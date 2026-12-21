@@ -4,6 +4,10 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Hive Viewer</title>
+    <script>
+      // Rust 建窗时注入已保存主题；普通浏览器环境回退为跟随系统。
+      document.documentElement.dataset.theme = window.__HIVE_INITIAL_THEME__ || "system";
+    </script>
   </head>
   <body>
     <div id="app"></div>

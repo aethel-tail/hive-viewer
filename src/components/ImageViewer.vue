@@ -7,7 +7,7 @@ import { t } from "@/i18n";
 const ZOOM_STEP = 25; // 固定档位步长（%）
 const ZOOM_MIN = 25;
 const ZOOM_MAX = 3200;
-const WHEEL_COOLDOWN_MS = 300;
+const WHEEL_COOLDOWN_MS = 33;
 const HQ_DEBOUNCE_MS = 150; // 高画质位图重生成防抖（缩放/窗口停稳后执行）
 
 type Size = { w: number; h: number };
@@ -140,9 +140,9 @@ function onEffectEnd() {
   clearBack();
 }
 
-// ---- 高画质降采样位图（适配窗口/缩小场景）----
-// <img> 始终是解码源，也是任何失败时的回退显示；图片被明显缩小时，
-// 后台按“显示分辨率”生成一张位图（分步预滤波 + Lanczos3 收尾，见 @/hqDownscale），
+// ---- 高画质重采样位图（放大/缩小场景）----
+// <img> 始终是解码源，也是任何失败时的回退显示；显示尺寸与原图不一致时，
+// 后台按“显示分辨率”与所选算法生成一张位图（分步预滤波 + 所选核收尾，见 @/hqDownscale），
 // 就绪后用它顶替 <img>。生成不阻塞翻页（先翻转、后热替换）。
 
 const hqCanvasEls = new Map<string, HTMLCanvasElement>();
@@ -206,6 +206,7 @@ async function runHq(i: number) {
     return;
   }
   const uri = L.uri;
+  const alg = store.generalSettings.resampling;
   const token = ++hqTokens[i];
   for (const t of hqTargets(L)) {
     const img = hqSources[i][t.which];
@@ -219,7 +220,7 @@ async function runHq(i: number) {
     }
     let result: HTMLCanvasElement | null = null;
     try {
-      result = await hqDownscale(img, t.w, t.h);
+      result = await hqDownscale(img, t.w, t.h, alg);
     } catch {
       result = null;
     }
@@ -227,7 +228,7 @@ async function runHq(i: number) {
       return; // 已过期（换图或重新调度）
     }
     if (!result) {
-      // 不适用（放大/几乎不缩/超预算）或失败：退回 <img>
+      // 不适用（同尺寸/超预算）或失败：退回 <img>
       releaseHqPage(i, t.which);
       continue;
     }
@@ -267,6 +268,15 @@ function releaseHq(i: number) {
 // 缩放模式/倍率/窗口尺寸变化 → 停稳后按新尺度重生成（旧位图继续显示到替换完成）
 watch(
   () => [containerSize.value, store.zoomMode, store.customZoom] as const,
+  () => {
+    scheduleHq(0);
+    scheduleHq(1);
+  },
+);
+
+// 重采样算法变化 → 按新算法重生成
+watch(
+  () => store.generalSettings.resampling,
   () => {
     scheduleHq(0);
     scheduleHq(1);
@@ -316,8 +326,8 @@ function dualLayoutFor(L: Layer) {
   }
   const a0 = s0.w / s0.h;
   const a1 = s1.w / s1.h;
-  // 与单页 fit 同规则：只缩不放。上限取两页较小原生高度，页面比窗口小就按原生尺寸并排。
-  const H = Math.min(cw / (a0 + a1), ch, s0.h, s1.h);
+  // 与单页 fit 同规则：等比缩放到整组恰好装进容器，小页也等比放大。
+  const H = Math.min(cw / (a0 + a1), ch);
   return { H, w0: H * a0, w1: H * a1, h0: s0.h, h1: s1.h };
 }
 
@@ -347,9 +357,8 @@ function layerSingleScale(L: Layer): number {
   if (store.zoomMode === "custom") {
     return store.customZoom / 100;
   }
-  // fit（含双页模式下的封面/横图独占等单张组）：只缩不放。
-  // 图片大于窗口时等比缩到长宽都装得下；原生尺寸装得下时保持 100% 不放大。
-  return Math.min(1, cw / iw, ch / ih);
+  // fit（含双页模式下的封面/横图独占等单张组）：等比缩放到长宽都装得下，小图也等比放大。
+  return Math.min(cw / iw, ch / ih);
 }
 
 // ---- 拖动平移 ----
@@ -612,7 +621,10 @@ defineExpose({
     ref="viewerEl"
     class="viewer-layer"
     :class="{ 'can-pan': canPan, panning: isPanning }"
-    :style="{ '--rot': rotation + 'deg' }"
+    :style="{
+      '--rot': rotation + 'deg',
+      imageRendering: store.generalSettings.resampling === 'nearest' ? 'pixelated' : 'auto',
+    }"
     @wheel.prevent="onWheel"
     @pointerdown="onPointerDown"
     @pointermove="onPointerMove"

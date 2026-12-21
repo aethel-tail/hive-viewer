@@ -3,6 +3,7 @@ import { defineStore } from "pinia";
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import { LazyStore } from "@tauri-apps/plugin-store";
 import { t, type Locale, type MessageKey } from "@/i18n";
+import type { ResamplingAlgorithm } from "@/hqDownscale";
 
 export interface ImageFile {
   name: string;
@@ -41,6 +42,7 @@ export const DEFAULT_GENERAL_SETTINGS = {
   shellContextMenuOpen: true, // 右键菜单：打开图片
   shellContextMenuConvert: true, // 右键菜单：格式转换
   endReachAction: "loop" as EndReachAction, // 到达收尾图片时执行
+  resampling: "lanczos" as ResamplingAlgorithm, // 缩放重采样算法：最近邻 / 双线性 / 双三次 / Lanczos3（默认）
   autoCheckUpdates: false, // 自动获取更新：每次启动后台静默检查 GitHub Release（默认关闭）
   theme: "system" as Theme, // 主题：跟随系统（默认）/ 黑 / 白 / 配色方案
   fontFamily: "", // 全局字体：'' = 默认链（思源 → 苹果 → 雅黑兜底，见 global.css --font-default）
@@ -891,6 +893,11 @@ export const useViewerStore = defineStore("viewer", () => {
       const gs = entries.get("generalSettings");
       if (gs && typeof gs === "object" && !generalSettingsEdited.value) {
         Object.assign(generalSettings, gs);
+        generalSettings.resampling = oneOf(
+          (gs as Record<string, unknown>).resampling,
+          ["nearest", "bilinear", "bicubic", "lanczos"],
+          DEFAULT_GENERAL_SETTINGS.resampling,
+        );
       }
       const sc = entries.get("shortcuts");
       if (sc && typeof sc === "object" && !shortcutsEdited.value) {
@@ -1130,10 +1137,12 @@ export const useViewerStore = defineStore("viewer", () => {
     stopSlideshow();
   });
 
-  loadSettings();
+  // main.ts 首屏挂载前等待设置读取，避免默认主题先绘制再切换。
+  const settingsReady = loadSettings();
   loadConvertSettings();
 
   return {
+    settingsReady,
     files,
     currentIndex,
     dataUri,
@@ -1171,6 +1180,7 @@ export const useViewerStore = defineStore("viewer", () => {
     clearConvertBatch,
     goPrev,
     goNext,
+    jumpToIndex,
     setZoomMode,
     setOriginalSize,
     startSlideshow,

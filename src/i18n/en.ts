@@ -100,6 +100,11 @@ export const en: Record<keyof typeof zhCN, string> = {
   "settings.general.endLoop": "Go to first image",
   "settings.general.endNone": "Do nothing",
   "settings.general.endAsk": "Ask",
+  "settings.general.resampling": "Resampling algorithm",
+  "settings.general.resamplingNearest": "Nearest neighbor",
+  "settings.general.resamplingBilinear": "Bilinear",
+  "settings.general.resamplingBicubic": "Bicubic",
+  "settings.general.resamplingLanczos": "Lanczos",
   "settings.general.autoCheckUpdates": "Check for updates automatically",
   "settings.general.autoCheckUpdatesHint":
     "Checks GitHub Releases silently in the background at startup. When a new version exists a small notice appears — click it to open the download page.",

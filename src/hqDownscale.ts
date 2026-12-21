@@ -1,17 +1,66 @@
 /**
- * 高画质降采样（适配窗口/缩小时让大图不再发糊）。
+ * 高画质显示位图重采样（放大/缩小均按所选算法输出，替代浏览器合成器的默认缩放）。
  *
- * 浏览器把 <img> 的缩放交给合成器，滤波只有双线性/mipmap 级别，没有 Lanczos 档位；
- * 这里自绘一张“显示分辨率”的位图：分步减半预滤波（原生 drawImage，快而稳），
- * 最后一道用 WebGL 做 Lanczos3 收尾。任何一步失败都返回 null，调用方保持 <img>，
- * 效果退化为浏览器默认缩放（不会白屏/报错）。
+ * 浏览器把 <img> 的缩放交给合成器，滤波只有双线性/mipmap 级别；这里自绘一张
+ * “显示分辨率”的位图：非最近邻算法在强缩小时先做分步减半预滤波（原生 drawImage），
+ * 最后一道统一用 WebGL 按所选核（最近邻 / 双线性 / 双三次 / Lanczos3）采样收尾。
+ * 需要 WebGL 时先把 <img> 经 2D canvas 物化，避免直接上传 HTMLImageElement 的
+ * EXIF 方向语义风险。任何一步失败都返回 null，调用方保持 <img> 作为回退。
  *
- * 开销：目标位图 ≈ 视口物理像素（适配窗口时与图片大小无关），一次生成、后台分帧执行。
+ * 开销：目标位图 ≈ 视口物理像素，一次生成、后台分帧执行，串行复用 GL 画布。
  */
 
+export type ResamplingAlgorithm = "nearest" | "bilinear" | "bicubic" | "lanczos";
+
 export const HQ_MAX_PIXELS = 12_000_000; // 目标位图面积上限（约 4K 屏级）
-export const HQ_MIN_SHRINK = 0.7; // 显示尺寸/原图（设备像素）≤ 该值才值得重采样
 const STEP_LIMIT = 1.5; // 分步减半到这个倍率后交给最后一道
+
+const ALG_INDEX: Record<ResamplingAlgorithm, number> = {
+  nearest: 0,
+  bilinear: 1,
+  bicubic: 2,
+  lanczos: 3,
+};
+
+/** 一维最近邻核（支撑半径 0.5，端点取零以免同时命中相邻像素）。 */
+export function nearestKernel(x: number): number {
+  return Math.abs(x) < 0.5 ? 1 : 0;
+}
+
+/** 一维双线性三角形核（支撑 1）。 */
+export function bilinearKernel(x: number): number {
+  const ax = Math.abs(x);
+  return ax < 1 ? 1 - ax : 0;
+}
+
+/** 一维双三次核（Keys / Catmull-Rom，a = -0.5，支撑 2）。 */
+export function bicubicKernel(x: number): number {
+  const ax = Math.abs(x);
+  if (ax < 1) {
+    return 1.5 * ax * ax * ax - 2.5 * ax * ax + 1;
+  }
+  if (ax < 2) {
+    return -0.5 * ax * ax * ax + 2.5 * ax * ax - 4 * ax + 2;
+  }
+  return 0;
+}
+
+function sinc(x: number): number {
+  if (x === 0) {
+    return 1;
+  }
+  const px = Math.PI * x;
+  return Math.sin(px) / px;
+}
+
+/** 一维 Lanczos3 核（支撑 3）。 */
+export function lanczos3Kernel(x: number): number {
+  const ax = Math.abs(x);
+  if (ax >= 3) {
+    return 0;
+  }
+  return sinc(x) * sinc(x / 3);
+}
 
 /** 串行化：GL 画布/纹理是复用的，生成任务不并发。 */
 let chain: Promise<unknown> = Promise.resolve();
@@ -26,11 +75,12 @@ function yieldToPaint(): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve));
 }
 
-/** 缩小到目标尺寸的高画质位图；不适用（放大/几乎不缩/超预算）或失败时返回 null。 */
+/** 按所选算法缩放到目标尺寸的高画质位图；同尺寸/超预算或失败时返回 null。 */
 export function hqDownscale(
   img: HTMLImageElement,
   targetW: number,
   targetH: number,
+  algorithm: ResamplingAlgorithm = "lanczos",
 ): Promise<HTMLCanvasElement | null> {
   const sw = img.naturalWidth;
   const sh = img.naturalHeight;
@@ -39,10 +89,10 @@ export function hqDownscale(
   }
   const tw = Math.max(1, Math.round(targetW));
   const th = Math.max(1, Math.round(targetH));
-  if (Math.max(tw / sw, th / sh) > HQ_MIN_SHRINK || tw * th > HQ_MAX_PIXELS) {
+  if ((tw === sw && th === sh) || tw * th > HQ_MAX_PIXELS) {
     return Promise.resolve(null);
   }
-  return serialize(() => build(img, sw, sh, tw, th));
+  return serialize(() => build(img, sw, sh, tw, th, algorithm));
 }
 
 function stepCanvas(src: CanvasImageSource, dw: number, dh: number): HTMLCanvasElement | null {
@@ -59,39 +109,44 @@ function stepCanvas(src: CanvasImageSource, dw: number, dh: number): HTMLCanvasE
   return canvas;
 }
 
+function releaseCanvas(canvas: HTMLCanvasElement): void {
+  canvas.width = 1;
+  canvas.height = 1;
+}
+
 async function build(
   img: HTMLImageElement,
   sw: number,
   sh: number,
   tw: number,
   th: number,
+  algorithm: ResamplingAlgorithm,
 ): Promise<HTMLCanvasElement | null> {
   let src: CanvasImageSource = img;
   let cw = sw;
   let ch = sh;
   let stepped: HTMLCanvasElement | null = null;
-  while (Math.max(cw / tw, ch / th) > STEP_LIMIT) {
-    const nw = Math.max(tw, Math.round(cw / 2));
-    const nh = Math.max(th, Math.round(ch / 2));
-    if (nw >= cw && nh >= ch) {
-      break;
+  // 最近邻跳过预滤波，避免平均混合破坏单像素采样；放大与轻微缩小直接进入最终核。
+  if (algorithm !== "nearest") {
+    while (Math.max(cw / tw, ch / th) > STEP_LIMIT) {
+      const nw = Math.max(tw, Math.round(cw / 2));
+      const nh = Math.max(th, Math.round(ch / 2));
+      if (nw >= cw && nh >= ch) {
+        break;
+      }
+      const next = stepCanvas(src, nw, nh);
+      if (!next) {
+        return null;
+      }
+      if (src instanceof HTMLCanvasElement) {
+        releaseCanvas(src); // 已画出下一步：立即释放上一张中间画布
+      }
+      src = next;
+      cw = nw;
+      ch = nh;
+      stepped = next;
+      await yieldToPaint();
     }
-    const next = stepCanvas(src, nw, nh);
-    if (!next) {
-      return null;
-    }
-    if (src instanceof HTMLCanvasElement) {
-      src.width = 1; // 已画出下一步：立即释放上一张中间画布
-      src.height = 1;
-    }
-    src = next;
-    cw = nw;
-    ch = nh;
-    stepped = next;
-    await yieldToPaint();
-  }
-  if (stepped && cw === tw && ch === th) {
-    return stepped;
   }
 
   const out = document.createElement("canvas");
@@ -101,25 +156,26 @@ async function build(
   if (!ctx) {
     return null;
   }
-  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingEnabled = algorithm !== "nearest";
   ctx.imageSmoothingQuality = "high";
 
-  // 分步后的残余一律交给 Lanczos 收尾；未分步（轻微缩小）保持原生一步：
-  // img（含 EXIF/AVIF 方向）直接进纹理时方向语义不明确，且 1x~1.5x 的差距很小。
-  if (stepped) {
-    const gl = getGlPipe();
-    if (gl && lanczosInto(gl, stepped, tw, th)) {
-      ctx.drawImage(gl.canvas, 0, 0, tw, th);
-      gl.canvas.width = 1; // 结果已拷出：释放共享 GL 画布的尺寸占用（下次用前重设）
-      gl.canvas.height = 1;
-    } else {
-      ctx.drawImage(stepped, 0, 0, tw, th);
-    }
-    stepped.width = 1; // 结果已拷出：释放最后一张中间画布
-    stepped.height = 1;
-    return out;
+  const gl = getGlPipe();
+  // 未分步时先把 <img> 物化成 1:1 2D canvas（烘焙 EXIF 方向）再进 WebGL；
+  // 无 GL 或失败时退回原生 drawImage（同样支持放大/缩小，画质由浏览器兜底）。
+  const glSrc = gl && !stepped ? stepCanvas(img, sw, sh) : null;
+  const texSrc = stepped ?? glSrc;
+  if (gl && texSrc && resampleInto(gl, texSrc, tw, th, algorithm)) {
+    ctx.drawImage(gl.canvas, 0, 0, tw, th);
+    releaseCanvas(gl.canvas); // 结果已拷出：释放共享 GL 画布的尺寸占用（下次用前重设）
+  } else {
+    ctx.drawImage(src, 0, 0, tw, th);
   }
-  ctx.drawImage(src, 0, 0, tw, th);
+  if (glSrc) {
+    releaseCanvas(glSrc);
+  }
+  if (stepped) {
+    releaseCanvas(stepped);
+  }
   return out;
 }
 
@@ -133,6 +189,7 @@ interface GlPipe {
   uSrcSize: WebGLUniformLocation | null;
   uRatio: WebGLUniformLocation | null;
   uOutSize: WebGLUniformLocation | null;
+  uAlg: WebGLUniformLocation | null;
 }
 
 let glPipe: GlPipe | null | undefined;
@@ -199,6 +256,7 @@ function getGlPipe(): GlPipe | null {
     uSrcSize: gl.getUniformLocation(program, "u_src_size"),
     uRatio: gl.getUniformLocation(program, "u_ratio"),
     uOutSize: gl.getUniformLocation(program, "u_out_size"),
+    uAlg: gl.getUniformLocation(program, "u_alg"),
   };
   return glPipe;
 }
@@ -221,8 +279,14 @@ function compileShader(
   return shader;
 }
 
-/** 把 src（canvas）用 Lanczos3 采样到 tw×th，画进共享 GL 画布。 */
-function lanczosInto(p: GlPipe, src: HTMLCanvasElement, tw: number, th: number): boolean {
+/** 把 canvas 按所选核采样到 tw×th，画进共享 GL 画布。 */
+function resampleInto(
+  p: GlPipe,
+  src: HTMLCanvasElement,
+  tw: number,
+  th: number,
+  algorithm: ResamplingAlgorithm,
+): boolean {
   try {
     const { gl } = p;
     const sw = src.width;
@@ -240,6 +304,7 @@ function lanczosInto(p: GlPipe, src: HTMLCanvasElement, tw: number, th: number):
     gl.uniform2f(p.uSrcSize, sw, sh);
     gl.uniform2f(p.uRatio, sw / tw, sh / th);
     gl.uniform2f(p.uOutSize, tw, th);
+    gl.uniform1i(p.uAlg, ALG_INDEX[algorithm]);
     gl.bindBuffer(gl.ARRAY_BUFFER, p.buffer);
     gl.enableVertexAttribArray(p.aPos);
     gl.vertexAttribPointer(p.aPos, 2, gl.FLOAT, false, 0, 0);
@@ -262,13 +327,15 @@ void main() {
 }
 `;
 
-// 目标像素（左上原点）→ 源图连续坐标 → 6×6 抽头 Lanczos3（沿轴可分离，权重取乘积）。
-// 透明像素按预乘累加，避免透明边缘出现黑边；边缘抽头按夹取复制。
+// 目标像素（左上原点）→ 源图连续坐标 → 按 u_alg 分支采样：
+// 0 最近邻（1 次）、1 双线性（4 次）、2 双三次 Catmull-Rom a=-0.5（16 次）、3 Lanczos3（36 次）。
+// 各核公式与上方导出的 TS kernel 保持一致；透明像素按预乘累加避免黑边，边缘抽头按夹取复制。
 const FRAGMENT_SRC = `
 precision highp float;
 uniform sampler2D u_src;
 uniform vec2 u_src_size;
 uniform vec2 u_ratio;
+uniform int u_alg;
 varying vec2 v_px;
 const float PI = 3.141592653589793;
 float sinc_(float x) {
@@ -276,25 +343,59 @@ float sinc_(float x) {
   if (ax < 1e-4) return 1.0;
   return sin(PI * x) / (PI * x);
 }
-float lanczos3(float x) {
+float bicubic_(float x) {
+  float ax = abs(x);
+  if (ax < 1.0) return 1.5 * ax * ax * ax - 2.5 * ax * ax + 1.0;
+  if (ax < 2.0) return -0.5 * ax * ax * ax + 2.5 * ax * ax - 4.0 * ax + 2.0;
+  return 0.0;
+}
+float lanczos3_(float x) {
   float ax = abs(x);
   if (ax >= 3.0) return 0.0;
   return sinc_(x) * sinc_(x / 3.0);
 }
+vec4 premul_(vec4 c) {
+  return vec4(c.rgb * c.a, c.a);
+}
+vec4 tap_(vec2 tc) {
+  vec2 tp = clamp(tc, vec2(0.0), u_src_size - 1.0);
+  return texture2D(u_src, (tp + 0.5) / u_src_size);
+}
 void main() {
   vec2 src = (v_px + 0.5) * u_ratio - 0.5; // src texel-center space (top-left origin)
+  if (u_alg == 0) {
+    gl_FragColor = premul_(tap_(floor(src + 0.5)));
+    return;
+  }
   vec2 base = floor(src);
+  if (u_alg == 1) {
+    vec2 f = src - base;
+    gl_FragColor =
+      premul_(tap_(base)) * ((1.0 - f.x) * (1.0 - f.y)) +
+      premul_(tap_(base + vec2(1.0, 0.0))) * (f.x * (1.0 - f.y)) +
+      premul_(tap_(base + vec2(0.0, 1.0))) * ((1.0 - f.x) * f.y) +
+      premul_(tap_(base + vec2(1.0, 1.0))) * (f.x * f.y);
+    return;
+  }
   vec4 acc = vec4(0.0);
   float wsum = 0.0;
-  for (int j = -2; j <= 3; j++) {
-    float wy = lanczos3(src.y - (base.y + float(j)));
-    for (int i = -2; i <= 3; i++) {
-      float w = lanczos3(src.x - (base.x + float(i))) * wy;
-      vec2 tp = clamp(base + vec2(float(i), float(j)), vec2(0.0), u_src_size - 1.0);
-      vec4 c = texture2D(u_src, (tp + 0.5) / u_src_size);
-      acc += vec4(c.rgb * c.a, c.a) * w;
-      wsum += w;
-  
+  if (u_alg == 2) {
+    for (int j = -1; j <= 2; j++) {
+      float wy = bicubic_(src.y - (base.y + float(j)));
+      for (int i = -1; i <= 2; i++) {
+        float w = bicubic_(src.x - (base.x + float(i))) * wy;
+        acc += premul_(tap_(base + vec2(float(i), float(j)))) * w;
+        wsum += w;
+      }
+    }
+  } else {
+    for (int j = -2; j <= 3; j++) {
+      float wy = lanczos3_(src.y - (base.y + float(j)));
+      for (int i = -2; i <= 3; i++) {
+        float w = lanczos3_(src.x - (base.x + float(i))) * wy;
+        acc += premul_(tap_(base + vec2(float(i), float(j)))) * w;
+        wsum += w;
+      }
     }
   }
   if (wsum <= 0.0) discard;

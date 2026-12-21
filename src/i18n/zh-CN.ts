@@ -99,6 +99,11 @@ export const zhCN = {
   "settings.general.endLoop": "转到首个文件",
   "settings.general.endNone": "无操作",
   "settings.general.endAsk": "询问",
+  "settings.general.resampling": "重采样算法",
+  "settings.general.resamplingNearest": "最近邻",
+  "settings.general.resamplingBilinear": "双线性",
+  "settings.general.resamplingBicubic": "双三次",
+  "settings.general.resamplingLanczos": "Lanczos",
   "settings.general.autoCheckUpdates": "自动获取更新",
   "settings.general.autoCheckUpdatesHint":
     "启动时在后台静默检查 GitHub Release，发现新版本会轻提示，点击提示即可打开下载页。",

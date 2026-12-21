@@ -1,7 +1,7 @@
 import { createApp } from "vue";
 import { createPinia } from "pinia";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
-import { setSettingsReadOnly } from "./stores/viewer";
+import { setSettingsReadOnly, useViewerStore } from "./stores/viewer";
 import App from "./App.vue";
 import ConvertWindow from "./ConvertWindow.vue";
 
@@ -21,6 +21,13 @@ if (isConvert) {
   setSettingsReadOnly();
 }
 
-const app = createApp(isConvert ? ConvertWindow : App);
-app.use(createPinia());
-app.mount("#app");
+async function bootstrap() {
+  const app = createApp(isConvert ? ConvertWindow : App);
+  const pinia = createPinia();
+  app.use(pinia);
+  // 设置读取完成后再创建首屏，主题 effect 第一次拿到的就是持久化值。
+  await useViewerStore(pinia).settingsReady;
+  app.mount("#app");
+}
+
+void bootstrap();

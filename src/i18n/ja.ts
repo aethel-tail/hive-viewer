@@ -100,6 +100,11 @@ export const ja: Record<keyof typeof zhCN, string> = {
   "settings.general.endLoop": "最初の画像へ移動",
   "settings.general.endNone": "何もしない",
   "settings.general.endAsk": "確認する",
+  "settings.general.resampling": "リサンプリングアルゴリズム",
+  "settings.general.resamplingNearest": "最近傍法",
+  "settings.general.resamplingBilinear": "バイリニア",
+  "settings.general.resamplingBicubic": "バイキュービック",
+  "settings.general.resamplingLanczos": "Lanczos",
   "settings.general.autoCheckUpdates": "更新を自動取得",
   "settings.general.autoCheckUpdatesHint":
     "起動時にバックグラウンドで GitHub Release を静かに確認します。新しいバージョンがあると通知が出て、クリックでダウンロードページを開きます。",

@@ -100,6 +100,11 @@ export const zhTW: Record<keyof typeof zhCN, string> = {
   "settings.general.endLoop": "跳至第一個檔案",
   "settings.general.endNone": "無操作",
   "settings.general.endAsk": "詢問",
+  "settings.general.resampling": "重取樣演算法",
+  "settings.general.resamplingNearest": "最近鄰",
+  "settings.general.resamplingBilinear": "雙線性",
+  "settings.general.resamplingBicubic": "雙三次",
+  "settings.general.resamplingLanczos": "Lanczos",
   "settings.general.autoCheckUpdates": "自動取得更新",
   "settings.general.autoCheckUpdatesHint":
     "啟動時在背景下靜默檢查 GitHub Release，發現新版本會輕提示，點擊提示即可開啟下載頁。",

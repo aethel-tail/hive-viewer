@@ -124,7 +124,7 @@ mod tests {
         avif_container_orientation, avif_exif_orientation, convert_request, decode_image,
         has_image_extension, image_dims, is_convert_invocation, is_owned_convert_list,
         merge_convert_patch, natural_cmp, process_image, read_convert_list, read_orientation,
-        ConvertOptions,
+        sanitize_theme, ConvertOptions,
     };
     use image::{DynamicImage, ImageFormat};
     use std::cmp::Ordering;
@@ -544,6 +544,26 @@ mod tests {
         assert_eq!(avif_exif_orientation(ImageRotation::D90, Some(ImageMirror::LeftRight)), 7u8);
         assert_eq!(avif_exif_orientation(ImageRotation::D180, Some(ImageMirror::LeftRight)), 4u8);
         assert_eq!(avif_exif_orientation(ImageRotation::D270, Some(ImageMirror::LeftRight)), 5u8);
+    }
+
+    // ---- 启动首帧主题白名单 ----
+
+    #[test]
+    fn sanitize_theme_keeps_valid_and_falls_back_to_system() {
+        for theme in [
+            "system", "dark", "light", "warm", "night", "forest", "ocean", "sakura", "graphite",
+        ] {
+            assert_eq!(sanitize_theme(Some(theme)), theme);
+        }
+        for invalid in [
+            None,
+            Some(""),
+            Some("Dark"),
+            Some("neon"),
+            Some("dark\"; alert(1); //"),
+        ] {
+            assert_eq!(sanitize_theme(invalid), "system");
+        }
     }
 }
 
@@ -1383,7 +1403,8 @@ fn create_main_window(app: &AppHandle) -> tauri::Result<tauri::WebviewWindow> {
         .iter()
         .find(|w| w.label == "main")
         .expect("tauri.conf.json 缺少 main 窗口配置");
-    let builder = WebviewWindowBuilder::from_config(app, config)?;
+    let builder = WebviewWindowBuilder::from_config(app, config)?
+        .initialization_script(startup_theme_script(app));
     let builder = match last_main_window_state(app) {
         MainWindowState::Fullscreen => builder.fullscreen(true),
         MainWindowState::Maximized => builder.maximized(true),
@@ -1413,6 +1434,38 @@ fn create_main_window(app: &AppHandle) -> tauri::Result<tauri::WebviewWindow> {
         persist_main_window_state(&handle, state);
     });
     Ok(window)
+}
+
+/// 主题白名单：合法值原样返回，缺失或非法回退 "system"（纯函数，便于单测）。
+fn sanitize_theme(theme: Option<&str>) -> &'static str {
+    match theme {
+        Some("system") => "system",
+        Some("dark") => "dark",
+        Some("light") => "light",
+        Some("warm") => "warm",
+        Some("night") => "night",
+        Some("forest") => "forest",
+        Some("ocean") => "ocean",
+        Some("sakura") => "sakura",
+        Some("graphite") => "graphite",
+        _ => "system",
+    }
+}
+
+/// 建窗时同步读取 settings.json 的 generalSettings.theme，生成首帧初始化脚本。
+/// 必须在 build() 前注入：等前端挂载再设置会晚于首绘，出现「默认亮色 → 目标主题」
+/// 闪烁；建窗时读盘一次即可同时覆盖主窗口和独立转换窗口，不依赖 localStorage。
+fn startup_theme_script(app: &AppHandle) -> String {
+    let theme = app
+        .store("settings.json")
+        .ok()
+        .and_then(|store| store.get("generalSettings"))
+        .and_then(|g| g.get("theme").and_then(|t| t.as_str()).map(str::to_owned));
+    // 白名单只返回静态字面量，serde_json 序列化保证 JS 字符串安全转义。
+    let theme_json = serde_json::to_string(sanitize_theme(theme.as_deref()))
+        .unwrap_or_else(|_| "\"system\"".into());
+    // 此阶段 documentElement 可能尚未创建；只传值，由 index.html 头部同步应用。
+    format!("window.__HIVE_INITIAL_THEME__ = {};", theme_json)
 }
 
 /// 读取上次退出时的主窗口状态（键缺失 / 非法值都按普通窗口化处理）。
@@ -1483,6 +1536,7 @@ fn open_convert_window(app: &AppHandle, paths: Vec<String>) {
         .inner_size(1200.0, 820.0)
         .min_inner_size(900.0, 600.0)
         .center()
+        .initialization_script(startup_theme_script(app))
         .build();
 }
 

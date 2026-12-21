@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed } from "vue";
+import { computed, ref } from "vue";
 import { storeToRefs } from "pinia";
 import { useViewerStore } from "@/stores/viewer";
 import { useBarVisibility } from "@/composables/useBarVisibility";
@@ -23,6 +23,8 @@ const emit = defineEmits<{
   deleteFile: [];
 }>();
 
+const hoverIndex = ref<number | null>(null);
+
 const progressPercent = computed(() => {
   const total = files.value.length;
   if (total <= 1) {
@@ -30,6 +32,41 @@ const progressPercent = computed(() => {
   }
   return (currentIndex.value / (total - 1)) * 100;
 });
+
+const progressLabel = computed(() => {
+  const total = files.value.length;
+  if (total === 0) {
+    return "";
+  }
+  const index = Math.min(Math.max(hoverIndex.value ?? currentIndex.value, 0), total - 1);
+  return `${index + 1} / ${total} · ${files.value[index].name}`;
+});
+
+async function onProgressInput(event: Event) {
+  const index = Number((event.target as HTMLInputElement).value);
+  if (index !== currentIndex.value) {
+    await store.jumpToIndex(index);
+    store.resetSlideshowTimer();
+  }
+}
+
+function onProgressPointerMove(event: PointerEvent) {
+  const total = files.value.length;
+  if (total === 0) {
+    hoverIndex.value = null;
+    return;
+  }
+  if (total === 1) {
+    hoverIndex.value = 0;
+    return;
+  }
+  const rect = (event.currentTarget as HTMLElement).getBoundingClientRect();
+  if (rect.width <= 0) {
+    return;
+  }
+  const ratio = Math.min(1, Math.max(0, (event.clientX - rect.left) / rect.width));
+  hoverIndex.value = Math.round(ratio * (total - 1));
+}
 </script>
 
 <template>
@@ -64,11 +101,28 @@ const progressPercent = computed(() => {
 
     <div class="bfb-center">
       <div class="progress-row">
-        <div class="progress-track">
-          <div
-            class="progress-fill"
-            :style="{ transform: `scaleX(${progressPercent / 100})` }"
-          ></div>
+        <div
+          class="progress-control"
+          @pointermove="onProgressPointerMove"
+          @pointerleave="hoverIndex = null"
+          @pointercancel="hoverIndex = null"
+        >
+          <div class="progress-track">
+            <div
+              class="progress-fill"
+              :style="{ transform: `scaleX(${progressPercent / 100})` }"
+            ></div>
+          </div>
+          <input
+            class="progress-slider"
+            type="range"
+            min="0"
+            :max="Math.max(0, files.length - 1)"
+            :value="currentIndex"
+            :title="progressLabel"
+            :aria-label="progressLabel"
+            @input="onProgressInput"
+          />
         </div>
       </div>
 
@@ -232,8 +286,15 @@ const progressPercent = computed(() => {
   width: 100%;
 }
 
-.progress-track {
+.progress-control {
+  position: relative;
   flex: 1;
+  min-width: 0;
+  height: 6px;
+}
+
+.progress-track {
+  width: 100%;
   height: 6px;
   overflow: hidden;
   background: var(--border);
@@ -250,6 +311,57 @@ const progressPercent = computed(() => {
   transform-origin: left center;
   transition: transform 200ms ease-out;
   will-change: transform;
+}
+
+.progress-slider {
+  position: absolute;
+  top: 50%;
+  left: -6px;
+  z-index: 1;
+  width: calc(100% + 12px);
+  height: 18px;
+  padding: 0;
+  margin: 0;
+  appearance: none;
+  cursor: pointer;
+  outline: none;
+  background: transparent;
+  border: none;
+  transform: translateY(-50%);
+  -webkit-tap-highlight-color: transparent;
+}
+
+.progress-slider::-webkit-slider-runnable-track {
+  width: 100%;
+  height: 6px;
+  background: transparent;
+  border: none;
+}
+
+.progress-slider::-webkit-slider-thumb {
+  width: 12px;
+  height: 12px;
+  margin-top: -3px;
+  appearance: none;
+  cursor: pointer;
+  background: var(--accent);
+  border: 2px solid var(--panel-a);
+  border-radius: 50%;
+  box-shadow:
+    0 0 0 1px var(--border-alpha),
+    0 1px 3px var(--glow);
+  transition: transform 120ms ease-out;
+}
+
+.progress-slider:hover::-webkit-slider-thumb,
+.progress-slider:active::-webkit-slider-thumb {
+  transform: scale(1.2);
+}
+
+.progress-slider:focus-visible::-webkit-slider-thumb {
+  box-shadow:
+    0 0 0 2px var(--panel-a),
+    0 0 0 4px var(--accent);
 }
 
 .zoom-row {

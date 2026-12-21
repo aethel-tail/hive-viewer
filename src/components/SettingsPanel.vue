@@ -68,6 +68,14 @@ const endReachOptions = computed<{ value: EndReachAction; label: string }[]>(() 
   { value: "ask", label: t("settings.general.endAsk") },
 ]);
 
+type ResamplingAlgorithm = typeof DEFAULT_GENERAL_SETTINGS.resampling;
+const resamplingOptions = computed<{ value: ResamplingAlgorithm; label: string }[]>(() => [
+  { value: "nearest", label: t("settings.general.resamplingNearest") },
+  { value: "bilinear", label: t("settings.general.resamplingBilinear") },
+  { value: "bicubic", label: t("settings.general.resamplingBicubic") },
+  { value: "lanczos", label: t("settings.general.resamplingLanczos") },
+]);
+
 // 快捷键列表（预设，可点击重新录制）
 const SHORTCUT_ITEMS = [
   "prev",
@@ -319,6 +327,10 @@ function confirm() {
             <div class="setting-row">
               <span class="setting-label">{{ t("settings.general.endReachAction") }}</span>
               <Select v-model="draft.endReachAction" :options="endReachOptions" />
+            </div>
+            <div class="setting-row">
+              <span class="setting-label">{{ t("settings.general.resampling") }}</span>
+              <Select v-model="draft.resampling" :options="resamplingOptions" />
             </div>
             <div class="setting-row">
               <span class="setting-label">{{ t("settings.general.autoCheckUpdates") }}</span>
