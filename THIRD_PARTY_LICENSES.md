@@ -6,24 +6,26 @@ Hive Viewer 自身以 MIT 许可证发布（见 [`LICENSE`](LICENSE)）。本文
 
 ## 主要组件
 
-| 组件                                                                                                                                                     | 版本                   | 许可证                                        | 版权                                                                                   |
-| -------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------- | --------------------------------------------- | -------------------------------------------------------------------------------------- |
-| `re_rav1d`（Rust 版 dav1d 解码器，经 `src-tauri/vendor/dav1d-shim` 以 `dav1d` 之名供 `image` 的 `avif-native` 使用）                                     | 0.1.3                  | BSD-2-Clause                                  | Rav1d Developers, Prossimo                                                             |
-| `re_rav1d::dav1d` 模块（派生自 dav1d-rs 的安全 API 封装）                                                                                                | —                      | MIT                                           | Copyright (c) 2018 Luca Barbato                                                        |
-| `mp4parse`（AVIF/ISO-BMFF 容器解析：irot/imir、ispe 等）                                                                                                 | 0.17.0                 | MPL-2.0                                       | Mozilla（Ralph Giles, Matthew Gregan, Alfredo Yang, Jon Bauman, Bryce Seager van Dyk） |
-| `image`                                                                                                                                                  | 0.25.10                | MIT OR Apache-2.0                             | The image-rs Developers                                                                |
-| `ravif` / `rav1e` / `avif-serialize`（AVIF 编码）                                                                                                        | 0.13.0 / 0.8.1 / 0.8.9 | BSD-3-Clause / BSD-2-Clause / BSD-3-Clause    | Kornel Lesiński；Thomas Daede 等                                                       |
-| `webp` / `libwebp-sys`（含内置的 libwebp C 库）                                                                                                          | 0.3.1 / 0.9.6          | MIT OR Apache-2.0；libwebp 为 BSD-3-Clause    | Jared Forth；libwebp 作者（Google Inc.）                                               |
-| `kamadak-exif`                                                                                                                                           | 0.5.5                  | BSD-2-Clause                                  | KAMADA Ken'ichi                                                                        |
-| `tauri`、`tauri-plugin-dialog`、`tauri-plugin-single-instance`、`tauri-plugin-store`、`wry`、`tao`、`muda`、`tray-icon`、`window-vibrancy` 等 Tauri 组件 | 2.x                    | Apache-2.0 OR MIT                             | Tauri Programme within The Commons Conservancy                                         |
-| `webview2-com`、`windows`、`windows-sys`、`windows-core`                                                                                                 | 0.38 / 0.6x            | MIT OR Apache-2.0                             | Microsoft Corporation                                                                  |
-| `tokio`、`tracing`、`bytes`、`mio`、`socket2`                                                                                                            | 1.x                    | MIT（部分 MIT OR Apache-2.0）                 | Tokio Contributors                                                                     |
-| `serde`、`serde_json`、`thiserror`、`anyhow`、`itoa`、`ryu`、`proc-macro2`、`quote`、`syn`                                                               | 1.x / 2.x              | MIT OR Apache-2.0                             | David Tolnay, Erick Tryzelaar 等                                                       |
-| `base64`                                                                                                                                                 | 0.22.1                 | MIT OR Apache-2.0                             | Marshall Pierce                                                                        |
-| `trash`                                                                                                                                                  | 5.2.8                  | MIT                                           | Artur Kovacs                                                                           |
-| `moxcms`                                                                                                                                                 | 0.8.1                  | BSD-3-Clause OR Apache-2.0                    | Radzivon Bartoshyk                                                                     |
-| `zune-jpeg`、`zune-core`、`png`、`gif`、`qoi`、`weezl`、`tiff` 等图像编解码                                                                              | —                      | MIT OR Apache-2.0（部分含 Zlib）              | image-rs Developers、caleb 等                                                          |
-| `libc`、`cc`、`cfg-if`、`log`、`bitflags`、`once_cell`、`parking_lot`、`hashbrown` 等基础库                                                              | —                      | MIT OR Apache-2.0（个别为单 MIT / Unlicense） | 各上游作者                                                                             |
+| 组件                                                                                                                                                               | 版本                    | 许可证                                        | 版权                                                                                   |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------- | --------------------------------------------- | -------------------------------------------------------------------------------------- |
+| `re_rav1d`（Rust 版 dav1d 解码器，经 `src-tauri/vendor/dav1d-shim` 以 `dav1d` 之名供 `image` 的 `avif-native` 使用）                                               | 0.1.3                   | BSD-2-Clause                                  | Rav1d Developers, Prossimo                                                             |
+| `re_rav1d::dav1d` 模块（派生自 dav1d-rs 的安全 API 封装）                                                                                                          | —                       | MIT                                           | Copyright (c) 2018 Luca Barbato                                                        |
+| `mp4parse`（AVIF/ISO-BMFF 容器解析：irot/imir、ispe 等）                                                                                                           | 0.17.0                  | MPL-2.0                                       | Mozilla（Ralph Giles, Matthew Gregan, Alfredo Yang, Jon Bauman, Bryce Seager van Dyk） |
+| `rawler`（DNG / RAW 解码与显影，含 `dnglab` 相机数据库）                                                                                                           | 0.8.0                   | LGPL-2.1                                      | Daniel Vogelbacher、Pedro Côrte-Real 及 dnglab 贡献者                                  |
+| `jxl-oxide` 系列（`jxl-*`，JPEG-XL 解码）、`memmap2`、`libflate`、`multiversion`、`bitstream-io`、`enumn`、`lazy_static`、`md5`、`backtrace`、`num` 等 rawler 依赖 | 0.12.6 / 0.9 / 2.3.3 等 | MIT OR Apache-2.0（部分单 MIT / BSD 可选）    | 各上游作者                                                                             |
+| `image`                                                                                                                                                            | 0.25.10                 | MIT OR Apache-2.0                             | The image-rs Developers                                                                |
+| `ravif` / `rav1e` / `avif-serialize`（AVIF 编码）                                                                                                                  | 0.13.0 / 0.8.1 / 0.8.9  | BSD-3-Clause / BSD-2-Clause / BSD-3-Clause    | Kornel Lesiński；Thomas Daede 等                                                       |
+| `webp` / `libwebp-sys`（含内置的 libwebp C 库）                                                                                                                    | 0.3.1 / 0.9.6           | MIT OR Apache-2.0；libwebp 为 BSD-3-Clause    | Jared Forth；libwebp 作者（Google Inc.）                                               |
+| `kamadak-exif`                                                                                                                                                     | 0.5.5                   | BSD-2-Clause                                  | KAMADA Ken'ichi                                                                        |
+| `tauri`、`tauri-plugin-dialog`、`tauri-plugin-single-instance`、`tauri-plugin-store`、`wry`、`tao`、`muda`、`tray-icon`、`window-vibrancy` 等 Tauri 组件           | 2.x                     | Apache-2.0 OR MIT                             | Tauri Programme within The Commons Conservancy                                         |
+| `webview2-com`、`windows`、`windows-sys`、`windows-core`                                                                                                           | 0.38 / 0.6x             | MIT OR Apache-2.0                             | Microsoft Corporation                                                                  |
+| `tokio`、`tracing`、`bytes`、`mio`、`socket2`                                                                                                                      | 1.x                     | MIT（部分 MIT OR Apache-2.0）                 | Tokio Contributors                                                                     |
+| `serde`、`serde_json`、`thiserror`、`anyhow`、`itoa`、`ryu`、`proc-macro2`、`quote`、`syn`                                                                         | 1.x / 2.x               | MIT OR Apache-2.0                             | David Tolnay, Erick Tryzelaar 等                                                       |
+| `base64`                                                                                                                                                           | 0.22.1                  | MIT OR Apache-2.0                             | Marshall Pierce                                                                        |
+| `trash`                                                                                                                                                            | 5.2.8                   | MIT                                           | Artur Kovacs                                                                           |
+| `moxcms`                                                                                                                                                           | 0.8.1                   | BSD-3-Clause OR Apache-2.0                    | Radzivon Bartoshyk                                                                     |
+| `zune-jpeg`、`zune-core`、`png`、`gif`、`qoi`、`weezl`、`tiff` 等图像编解码                                                                                        | —                       | MIT OR Apache-2.0（部分含 Zlib）              | image-rs Developers、caleb 等                                                          |
+| `libc`、`cc`、`cfg-if`、`log`、`bitflags`、`once_cell`、`parking_lot`、`hashbrown` 等基础库                                                                        | —                       | MIT OR Apache-2.0（个别为单 MIT / Unlicense） | 各上游作者                                                                             |
 
 完整的传递依赖清单（含每个 crate 的精确版本与校验和）见 `src-tauri/Cargo.lock`；每个 crate 的 `license` 字段可在 crates.io / 本地 `~/.cargo/registry` 中核对。
 
@@ -66,7 +68,7 @@ POSSIBILITY OF SUCH DAMAGE.
 
 ### BSD-3-Clause
 
-适用于：`ravif`、`avif-serialize`、libwebp（`libwebp-sys` 内置的 C 库）、`brotli`（BSD-3-Clause AND MIT）、`moxcms`（亦可按 Apache-2.0 使用）等。
+适用于：`ravif`、`avif-serialize`、libwebp（`libwebp-sys` 内置的 C 库）、`brotli`（BSD-3-Clause AND MIT）、`moxcms`（亦可按 Apache-2.0 使用）、`num_enum` / `num_enum_derive`（亦可按 MIT 或 Apache-2.0 使用）等。
 
 ```
 Redistribution and use in source and binary forms, with or without
@@ -102,6 +104,7 @@ POSSIBILITY OF SUCH DAMAGE.
 - libwebp: Copyright (c) Google Inc. / WebP authors
 - `brotli`: Copyright (c) Daniel Reiter Horn and The Brotli Authors
 - `moxcms`: Copyright (c) Radzivon Bartoshyk
+- `num_enum`、`num_enum_derive`: Copyright (c) 2020 Adam Reichold and contributors
 
 ### MIT
 
@@ -145,6 +148,14 @@ SOFTWARE.
 许可证全文：<https://www.apache.org/licenses/LICENSE-2.0>
 
 版权行：Copyright (c) Tauri Programme within The Commons Conservancy and contributors；其余各 crate 版权归其作者所有（见上表）。
+
+### LGPL-2.1（`rawler`）
+
+`rawler` 0.8.0 以 GNU Lesser General Public License v2.1 发布，版权归 Daniel Vogelbacher、Pedro Côrte-Real 及 dnglab 贡献者所有。
+
+- 许可证全文：<https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html>
+- 对应源码：<https://crates.io/crates/rawler/0.8.0>、<https://github.com/dnglab/dnglab>（版本由本仓库 `src-tauri/Cargo.lock` 锁定）。
+- 本项目未修改 `rawler` 的源代码，以未修改的 crates.io 发布包作为普通 Rust 依赖静态链接使用；使用者可通过上述链接获取 Covered Software 源码，并可用替换/重链接方式替换该库。
 
 ### MPL-2.0（`mp4parse`）
 

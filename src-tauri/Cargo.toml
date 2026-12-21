@@ -28,6 +28,8 @@ webp = "0.3"
 # 不应用容器变换，需要自己读 meta 里的方向属性
 mp4parse = "0.17"
 kamadak-exif = "0.5"
+# DNG（Adobe Digital Negative）解码：纯 Rust rawler（仅启用 DNG，不开放其它 RAW 扩展名）
+rawler = "0.8"
 trash = "5.2.8"
 serde_json = "1.0.151"
 
@@ -67,4 +69,8 @@ opt-level = 3
 opt-level = 3
 
 [profile.release.package.libwebp-sys]
+opt-level = 3
+
+# DNG 去马赛克 / RAW develop 热点
+[profile.release.package.rawler]
 opt-level = 3

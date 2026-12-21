@@ -1,0 +1,686 @@
+//! DNG（Adobe Digital Negative）支持：
+//! - 主查看器优先提取内嵌 JPEG 预览（`prepare_display`），无可用预览时用 rawler 完整解码 + 显影。
+//! - 转换管线（`decode_image`）走完整 RAW 解码 + PPG 去马赛克 + sRGB 显影，保留全分辨率。
+//! - 生成的显示 JPEG 按「路径 + 文件大小 + mtime」做指纹缓存，源文件变更不会命中旧缓存；
+//!   内存 LRU 与磁盘缓存目录均有小上限，产物通过 asset 协议供 `<img>` 直接加载。
+
+use std::collections::VecDeque;
+use std::fs;
+use std::hash::{Hash, Hasher};
+use std::io::{BufWriter, Cursor, Write};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use image::{DynamicImage, ImageFormat};
+use rawler::decoders::{Orientation, RawDecodeParams};
+use rawler::formats::tiff::reader::TiffReader;
+use rawler::formats::tiff::GenericTiffReader;
+use rawler::imgop::develop::RawDevelop;
+use rawler::rawsource::RawSource;
+use rawler::tags::{DngTag, ExifTag};
+use serde::Serialize;
+
+/// 内嵌预览长边达到该阈值才直接作为主查看器显示位图，避免把 160×120 缩略图放大到全屏。
+const MIN_VIEWER_PREVIEW_EDGE: u32 = 1200;
+/// 显示 JPEG 质量（内嵌预览重编码 / 完整显影输出）
+const DISPLAY_JPEG_QUALITY: u8 = 90;
+/// 内存 LRU 条数与临时目录缓存上限（个数与总字节）
+const CACHE_LIMIT: usize = 12;
+const DISK_CACHE_MAX_FILES: usize = 16;
+const DISK_CACHE_MAX_BYTES: u64 = 128 * 1024 * 1024;
+
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DngDisplay {
+    pub path: String,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct SourceStamp {
+    path: PathBuf,
+    len: u64,
+    mtime_nanos: u128,
+}
+
+#[derive(Clone)]
+struct CacheEntry {
+    stamp: SourceStamp,
+    display: DngDisplay,
+}
+
+static DISPLAY_CACHE: Mutex<VecDeque<CacheEntry>> = Mutex::new(VecDeque::new());
+
+pub fn is_dng(path: &Path) -> bool {
+    if path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("dng"))
+    {
+        return true;
+    }
+    // 扩展名被改过但内容仍是 DNG（TIFF 头 + DNGVersion 标签）。
+    // 只先读 4 字节魔数：普通 JPEG/PNG/AVIF 在这里立即返回，绝不整文件读入。
+    use std::io::{Read, Seek};
+    let Ok(mut file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 4];
+    if file.read_exact(&mut magic).is_err()
+        || !matches!(&magic, [b'I', b'I', 42, 0] | [b'M', b'M', 0, 42])
+    {
+        return false;
+    }
+    if file.seek(std::io::SeekFrom::Start(0)).is_err() {
+        return false;
+    }
+    // sub_tags 传空：DNGVersion 不是 SubIFD 指针，避免把内联值当偏移解析
+    GenericTiffReader::new(&mut file, 0, 0, Some(1), &[])
+        .ok()
+        .and_then(|tiff| tiff.root_ifd().get_entry(DngTag::DNGVersion).map(|_| ()))
+        .is_some()
+}
+
+fn source_stamp(path: &Path) -> Result<SourceStamp, String> {
+    let meta = fs::metadata(path).map_err(|e| format!("无法读取 DNG 文件信息: {}", e))?;
+    let mtime_nanos = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    Ok(SourceStamp {
+        path: canonical,
+        len: meta.len(),
+        mtime_nanos,
+    })
+}
+
+/// 读取 TIFF/DNG 的方向标签 → EXIF Orientation（1..=8，未知按 1）。
+/// rawler 显影不做 EXIF 旋转，由调用方统一套用，避免与预览/前端重复旋转。
+fn rawler_orientation_to_exif(orientation: Orientation) -> u32 {
+    match orientation {
+        Orientation::Normal | Orientation::Unknown => 1,
+        Orientation::HorizontalFlip => 2,
+        Orientation::Rotate180 => 3,
+        Orientation::VerticalFlip => 4,
+        Orientation::Transpose => 5,
+        Orientation::Rotate90 => 6,
+        Orientation::Transverse => 7,
+        Orientation::Rotate270 => 8,
+    }
+}
+
+/// 用 rawler 完整解码并显影为未旋转的 RGB 图像，同时返回其 EXIF 方向码。
+/// PPG 去马赛克对损坏/极小 CFA 可能 panic，用 catch_unwind 兜底为普通错误。
+pub fn develop_raw(source: &RawSource) -> Result<(DynamicImage, u32), String> {
+    let raw = rawler::decode(source, &RawDecodeParams::default())
+        .map_err(|e| format!("解码 DNG RAW 数据失败: {}", e))?;
+    let orientation = rawler_orientation_to_exif(raw.orientation);
+    let developed = catch_unwind(AssertUnwindSafe(|| {
+        RawDevelop::default()
+            .develop_intermediate(&raw)
+            .and_then(|intermediate| {
+                intermediate.to_dynamic_image().ok_or_else(|| {
+                    rawler::RawlerError::DecoderFailed("无法构建显影图像缓冲区".to_string())
+                })
+            })
+    }))
+    .map_err(|_| "DNG 显影时发生内部错误（可能是不支持的传感器布局）".to_string())?
+    .map_err(|e| format!("DNG 显影失败: {}", e))?;
+    Ok((developed, orientation))
+}
+
+/// 读取嵌入在 IFD 里的独立 JPEG（JPEGInterchangeFormat 0x0201 / 0x0202）。
+/// 部分相机把大尺寸预览放在 ExifIFD / SubIFD 的这两个标签里，rawler 的
+/// preview_image 只查 SubIFD，这里补齐并返回最大的一张。
+fn extract_jpeg_interchange(source: &RawSource) -> Option<DynamicImage> {
+    let mut cursor = Cursor::new(source.buf());
+    let tiff = GenericTiffReader::new(&mut cursor, 0, 0, None, &[]).ok()?;
+    let mut best: Option<DynamicImage> = None;
+    for chain in tiff.chains() {
+        for ifd in chain.find_ifds_with_tag(ExifTag::JPEGInterchangeFormat) {
+            let Some(offset) = ifd
+                .get_entry(ExifTag::JPEGInterchangeFormat)
+                .map(|e| e.value.force_u64(0))
+            else {
+                continue;
+            };
+            let Some(len) = ifd
+                .get_entry(ExifTag::JPEGInterchangeFormatLength)
+                .map(|e| e.value.force_u64(0))
+            else {
+                continue;
+            };
+            let Ok(buf) = source.subview(offset.saturating_add(ifd.base as u64), len) else {
+                continue;
+            };
+            if !buf.starts_with(&[0xFF, 0xD8]) {
+                continue;
+            }
+            let Ok(img) = image::load_from_memory_with_format(buf, ImageFormat::Jpeg) else {
+                continue;
+            };
+            // 独立 JPEG 若自带 EXIF 方向则按自身方向校正；无 EXIF 的内嵌预览已是显示方向，
+            // 绝不能再套 RAW IFD 的方向（否则双重旋转）。
+            let oriented = jpeg_self_orientation(buf)
+                .and_then(|o| crate::orientation_transform(&img, o))
+                .unwrap_or(img);
+            if best.as_ref().is_none_or(|prev| {
+                oriented.width() as u64 * oriented.height() as u64
+                    > prev.width() as u64 * prev.height() as u64
+            }) {
+                best = Some(oriented);
+            }
+        }
+    }
+    best
+}
+
+fn jpeg_self_orientation(bytes: &[u8]) -> Option<u32> {
+    let exif = exif::Reader::new()
+        .read_from_container(&mut Cursor::new(bytes))
+        .ok()?;
+    exif.get_field(exif::Tag::Orientation, exif::In::PRIMARY)
+        .and_then(|f| f.value.get_uint(0))
+        .filter(|o| matches!(o, 2..=8))
+}
+
+/// 优先提取内嵌预览：rawler 的 SubIFD / 根 IFD 缩略图 + JPEGInterchangeFormat。
+/// 返回面积最大且至少 1×1 的预览。
+pub fn extract_embedded_preview(source: &RawSource) -> Option<DynamicImage> {
+    let mut best: Option<DynamicImage> = None;
+    if let Ok(decoder) = rawler::get_decoder(source) {
+        let params = RawDecodeParams::default();
+        for candidate in [
+            decoder.preview_image(source, &params).ok().flatten(),
+            decoder.thumbnail_image(source, &params).ok().flatten(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if candidate.width() > 0
+                && candidate.height() > 0
+                && best.as_ref().is_none_or(|prev| {
+                    candidate.width() as u64 * candidate.height() as u64
+                        > prev.width() as u64 * prev.height() as u64
+                })
+            {
+                best = Some(candidate);
+            }
+        }
+    }
+    if let Some(jpeg) = extract_jpeg_interchange(source) {
+        if best.as_ref().is_none_or(|prev| {
+            jpeg.width() as u64 * jpeg.height() as u64 > prev.width() as u64 * prev.height() as u64
+        }) {
+            best = Some(jpeg);
+        }
+    }
+    best.filter(|img| img.width() > 0 && img.height() > 0)
+}
+
+fn write_display_jpeg(img: &DynamicImage, stamp: &SourceStamp) -> Result<DngDisplay, String> {
+    static WRITE_SEQ: AtomicU32 = AtomicU32::new(0);
+    let dir = std::env::temp_dir().join("hive-dng-cache");
+    fs::create_dir_all(&dir).map_err(|e| format!("创建 DNG 缓存目录失败: {}", e))?;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    stamp.hash(&mut hasher);
+    let out = dir.join(format!("dng_{:016x}.jpg", hasher.finish()));
+    // 并发 warm + 翻页可能对同一 DNG 同时准备：先写唯一临时文件再改名，避免半截 JPEG。
+    let tmp = dir.join(format!(
+        "dng_{:016x}_{}_{}.tmp.jpg",
+        hasher.finish(),
+        std::process::id(),
+        WRITE_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let write_result = fs::File::create(&tmp).and_then(|file| {
+        let mut writer = BufWriter::new(file);
+        DynamicImage::ImageRgb8(img.to_rgb8())
+            .write_with_encoder(image::codecs::jpeg::JpegEncoder::new_with_quality(
+                &mut writer,
+                DISPLAY_JPEG_QUALITY,
+            ))
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        writer.flush()
+    });
+    if let Err(e) = write_result {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("编码 DNG 显示缓存失败: {}", e));
+    }
+    if !out.exists() {
+        fs::rename(&tmp, &out).map_err(|e| format!("保存 DNG 显示缓存失败: {}", e))?;
+    } else {
+        let _ = fs::remove_file(&tmp);
+    }
+    prune_disk_cache(&dir, &out);
+    Ok(DngDisplay {
+        path: out.to_string_lossy().to_string(),
+        width: img.width(),
+        height: img.height(),
+    })
+}
+
+/// 临时目录缓存上限：按修改时间保留最新 DISK_CACHE_MAX_FILES 个文件，且总量不超过 128 MiB。
+fn prune_disk_cache(dir: &Path, keep: &Path) {
+    let mut entries: Vec<(PathBuf, u64, SystemTime)> = fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().starts_with("dng_"))
+        .filter_map(|e| {
+            let meta = e.metadata().ok()?;
+            Some((e.path(), meta.len(), meta.modified().ok()?))
+        })
+        .collect();
+    entries.sort_by_key(|entry| std::cmp::Reverse(entry.2));
+    let mut total = 0u64;
+    for (idx, (path, len, _)) in entries.into_iter().enumerate() {
+        total = total.saturating_add(len);
+        if (idx >= DISK_CACHE_MAX_FILES || total > DISK_CACHE_MAX_BYTES) && path != keep {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+/// 主查看器用的 DNG 显示路径 + 实际位图尺寸（带源文件指纹缓存）。
+pub fn prepare_display(path: &str) -> Result<DngDisplay, String> {
+    let stamp = source_stamp(Path::new(path))?;
+    if let Ok(mut cache) = DISPLAY_CACHE.lock() {
+        if let Some(idx) = cache.iter().position(|e| e.stamp == stamp) {
+            let entry = cache.remove(idx).expect("index checked");
+            let display = entry.display.clone();
+            cache.push_front(entry);
+            if Path::new(&display.path).is_file() {
+                return Ok(display);
+            }
+            // 磁盘配额回收或外部清理可能先删掉文件，不能继续返回失效的 asset URL。
+        }
+    }
+
+    let source = RawSource::new(Path::new(path)).map_err(|e| format!("打开 DNG 失败: {}", e))?;
+    let embedded = extract_embedded_preview(&source);
+    let large_preview = embedded
+        .as_ref()
+        .filter(|img| img.width().max(img.height()) >= MIN_VIEWER_PREVIEW_EDGE);
+    let img = match large_preview {
+        Some(preview) => preview.clone(),
+        None => match develop_raw(&source) {
+            Ok((raw_img, orientation)) => {
+                crate::orientation_transform(&raw_img, orientation).unwrap_or(raw_img)
+            }
+            // 完整显影失败时，至少还有小缩略图可看
+            Err(err) => embedded.ok_or(err)?,
+        },
+    };
+    let display = write_display_jpeg(&img, &stamp)?;
+
+    if let Ok(mut cache) = DISPLAY_CACHE.lock() {
+        cache.retain(|e| e.stamp != stamp);
+        cache.push_front(CacheEntry {
+            stamp,
+            display: display.clone(),
+        });
+        // 只淘汰内存索引，磁盘文件由 prune_disk_cache 按上限回收，
+        // 避免前端 uriCache 仍持有的 asset URL 立即 404。
+        cache.truncate(CACHE_LIMIT);
+    }
+    Ok(display)
+}
+
+/// 转换管线入口：完整 RAW 显影（不旋转，交给 `process_image` 的 rotation 设置统一处理）。
+/// 返回 `(图像, 是否仍需应用 EXIF 方向)`；若相机压缩格式不受支持而回退到内嵌预览，
+/// 预览本身已是显示方向，调用方不应再做 EXIF 旋转。
+pub fn decode_for_convert(path: &str) -> Result<(DynamicImage, bool), String> {
+    let source = RawSource::new(Path::new(path)).map_err(|e| format!("打开 DNG 失败: {}", e))?;
+    match develop_raw(&source) {
+        Ok((img, _)) => Ok((img, true)),
+        Err(err) => extract_embedded_preview(&source)
+            .map(|img| (img, false))
+            .ok_or_else(|| format!("{}，且无可用的内嵌预览", err)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
+
+    static UNIQUE: AtomicU32 = AtomicU32::new(0);
+
+    #[test]
+    fn orientation_mapping_covers_all_eight_exif_codes() {
+        assert_eq!(rawler_orientation_to_exif(Orientation::Normal), 1);
+        assert_eq!(rawler_orientation_to_exif(Orientation::Unknown), 1);
+        assert_eq!(rawler_orientation_to_exif(Orientation::HorizontalFlip), 2);
+        assert_eq!(rawler_orientation_to_exif(Orientation::Rotate180), 3);
+        assert_eq!(rawler_orientation_to_exif(Orientation::VerticalFlip), 4);
+        assert_eq!(rawler_orientation_to_exif(Orientation::Transpose), 5);
+        assert_eq!(rawler_orientation_to_exif(Orientation::Rotate90), 6);
+        assert_eq!(rawler_orientation_to_exif(Orientation::Transverse), 7);
+        assert_eq!(rawler_orientation_to_exif(Orientation::Rotate270), 8);
+    }
+
+    #[test]
+    fn is_dng_accepts_case_insensitive_extension_and_rejects_others() {
+        assert!(is_dng(Path::new("a.dng")));
+        assert!(is_dng(Path::new("a.DNG")));
+        assert!(!is_dng(Path::new("a.nef")));
+        assert!(!is_dng(Path::new("a.cr2")));
+        assert!(!is_dng(Path::new("a.jpg")));
+    }
+
+    struct TempDng(PathBuf);
+
+    impl TempDng {
+        fn new(label: &str, bytes: &[u8]) -> Self {
+            let seq = UNIQUE.fetch_add(1, AtomicOrdering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "hive-dng-test-{}-{}-{}.dng",
+                std::process::id(),
+                seq,
+                label
+            ));
+            fs::write(&path, bytes).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDng {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+
+    fn srgb_test_image(w: u32, h: u32) -> image::RgbImage {
+        let mut img = image::RgbImage::new(w, h);
+        for (x, y, p) in img.enumerate_pixels_mut() {
+            *p = image::Rgb([
+                ((x * 200 / w.max(1)) % 256) as u8,
+                ((y * 200 / h.max(1)) % 256) as u8,
+                128,
+            ]);
+        }
+        img
+    }
+
+    /// 构造最小合法未压缩 16-bit RGGB Bayer DNG（可选内嵌 JPEGInterchangeFormat 预览）。
+    fn build_synthetic_dng(
+        w: u16,
+        h: u16,
+        orientation: u16,
+        preview_jpeg: Option<&[u8]>,
+    ) -> Vec<u8> {
+        let raw: Vec<u8> = (0..(w as u32 * h as u32))
+            .flat_map(|i| (((i * 37) % 4000 + 50) as u16).to_le_bytes())
+            .collect();
+        // (tag, type, count, value_or_placeholder)
+        let mut tags: Vec<(u16, u16, u32, u32)> = vec![
+            (256, 4, 1, w as u32),
+            (257, 4, 1, h as u32),
+            (258, 3, 1, 16),
+            (259, 3, 1, 1),
+            (262, 3, 1, 32803),
+            (273, 4, 1, 0), // StripOffsets -> patched
+            (277, 3, 1, 1),
+            (278, 4, 1, h as u32),
+            (279, 4, 1, raw.len() as u32),
+            (274, 3, 1, orientation as u32),
+            (50706, 1, 4, 0x0001_0400),
+            (50707, 1, 4, 0x0001_0400),
+            (50710, 3, 2, 0x0002_0002),
+            (33422, 1, 4, 0x0201_0100), // CFAPattern (0x828E) = [0, 1, 1, 2] (RGGB)
+            (50714, 4, 1, 0),
+            (50717, 4, 1, 4095),
+            (50721, 10, 9, 0), // ColorMatrix1 -> patched
+            (50728, 5, 3, 0),  // AsShotNeutral -> patched
+            (50778, 3, 1, 21),
+        ];
+        if preview_jpeg.is_some() {
+            tags.push((513, 4, 1, 0)); // JPEGInterchangeFormat -> patched
+            tags.push((514, 4, 1, 0)); // JPEGInterchangeFormatLength -> patched
+        }
+        tags.sort_by_key(|t| t.0);
+        let ifd_end = 8 + 2 + tags.len() * 12 + 4;
+        let raw_off = ifd_end as u32;
+        let matrix_off = raw_off + raw.len() as u32;
+        let neutral_off = matrix_off + 72;
+        let jpeg_off = neutral_off + 24;
+        for t in &mut tags {
+            match t.0 {
+                273 => t.3 = raw_off,
+                50721 => t.3 = matrix_off,
+                50728 => t.3 = neutral_off,
+                513 => {
+                    t.3 = jpeg_off;
+                    t.2 = 1;
+                }
+                514 => t.3 = preview_jpeg.map_or(0, |p| p.len() as u32),
+                _ => {}
+            }
+        }
+        let mut buf = Vec::with_capacity(jpeg_off as usize + preview_jpeg.map_or(0, |p| p.len()));
+        buf.extend_from_slice(&[b'I', b'I', 42, 0, 8, 0, 0, 0]);
+        buf.extend_from_slice(&(tags.len() as u16).to_le_bytes());
+        for (tag, typ, cnt, val) in &tags {
+            buf.extend_from_slice(&tag.to_le_bytes());
+            buf.extend_from_slice(&typ.to_le_bytes());
+            buf.extend_from_slice(&cnt.to_le_bytes());
+            buf.extend_from_slice(&val.to_le_bytes());
+        }
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&raw);
+        for v in [1000i32, 0, 0, 0, 1000, 0, 0, 0, 1000] {
+            buf.extend_from_slice(&v.to_le_bytes());
+            buf.extend_from_slice(&1000i32.to_le_bytes());
+        }
+        for _ in 0..3 {
+            buf.extend_from_slice(&1u32.to_le_bytes());
+            buf.extend_from_slice(&1u32.to_le_bytes());
+        }
+        if let Some(jpeg) = preview_jpeg {
+            buf.extend_from_slice(jpeg);
+        }
+        buf
+    }
+
+    #[test]
+    fn embedded_jpeg_preview_is_not_double_rotated() {
+        let mut jpeg = Cursor::new(Vec::new());
+        DynamicImage::ImageRgb8(srgb_test_image(64, 40))
+            .write_to(&mut jpeg, ImageFormat::Jpeg)
+            .unwrap();
+        let bytes = build_synthetic_dng(24, 16, 6, Some(jpeg.get_ref()));
+        let file = TempDng::new("preview", &bytes);
+        let source = RawSource::new(&file.0).unwrap();
+        let preview = extract_embedded_preview(&source).unwrap();
+        // 内嵌预览已是显示方向：RAW 的 Orientation=6 不能再旋转它
+        assert_eq!((preview.width(), preview.height()), (64, 40));
+    }
+
+    #[test]
+    fn embedded_preview_proxy_fallback_is_not_double_rotated() {
+        let mut jpeg = Cursor::new(Vec::new());
+        DynamicImage::ImageRgb8(srgb_test_image(64, 40))
+            .write_to(&mut jpeg, ImageFormat::Jpeg)
+            .unwrap();
+        let mut bytes = build_synthetic_dng(24, 16, 6, Some(jpeg.get_ref()));
+        // 保留 JPEG 预览标签，只破坏 RAW strip，强制转换代理走预览回退。
+        let entries = u16::from_le_bytes([bytes[8], bytes[9]]) as usize;
+        let invalid_offset = bytes.len() as u32 + 1;
+        for idx in 0..entries {
+            let entry = 10 + idx * 12;
+            if u16::from_le_bytes([bytes[entry], bytes[entry + 1]]) == 273 {
+                bytes[entry + 8..entry + 12].copy_from_slice(&invalid_offset.to_le_bytes());
+                break;
+            }
+        }
+        let file = TempDng::new("preview-proxy-fallback", &bytes);
+        let proxy = crate::get_proxy(file.0.to_str().unwrap()).unwrap();
+        assert_eq!((proxy.0, proxy.1, proxy.2), (64, 40, 1));
+        assert_eq!((proxy.3.width(), proxy.3.height()), (1200, 750));
+    }
+
+    #[test]
+    fn synthetic_dng_full_develop_rotates_display_only() {
+        let bytes = build_synthetic_dng(24, 16, 6, None);
+        let file = TempDng::new("full", &bytes);
+        let path = file.0.to_str().unwrap();
+
+        // 转换解码：未旋转的 24×16，由 process_image 按 EXIF 方向旋转为 16×24
+        let (decoded, needs_exif) = decode_for_convert(path).unwrap();
+        assert!(needs_exif);
+        assert_eq!((decoded.width(), decoded.height()), (24, 16));
+        let mut opts = crate::ConvertOptions {
+            rotation: "exif".to_string(),
+            resize_mode: "none".to_string(),
+            width: None,
+            height: None,
+            pad_color: None,
+            format: "png".to_string(),
+            lossless: false,
+            quality: None,
+            prefix: String::new(),
+        };
+        assert_eq!(crate::process_image(path, &opts).unwrap().width(), 16);
+        assert_eq!(crate::process_image(path, &opts).unwrap().height(), 24);
+
+        // 主查看器：小 RAW（无 ≥1200px 预览）走完整显影 + 方向校正
+        let display = prepare_display(path).unwrap();
+        assert_eq!((display.width, display.height), (16, 24));
+        let cached = image::open(&display.path).unwrap();
+        assert_eq!((cached.width(), cached.height()), (16, 24));
+        // 命中内存缓存返回同一路径；磁盘文件被回收后则自动重建
+        assert_eq!(prepare_display(path).unwrap().path, display.path);
+        fs::remove_file(&display.path).unwrap();
+        let rebuilt = prepare_display(path).unwrap();
+        assert_eq!(rebuilt.path, display.path);
+        assert!(Path::new(&rebuilt.path).is_file());
+
+        // 显式 cw90 不应叠加 EXIF 自动旋转
+        opts.rotation = "cw90".to_string();
+        let explicit = crate::process_image(path, &opts).unwrap();
+        assert_eq!((explicit.width(), explicit.height()), (16, 24));
+    }
+
+    #[test]
+    fn display_cache_invalidates_when_source_changes() {
+        let bytes_a = build_synthetic_dng(20, 12, 1, None);
+        let bytes_b = build_synthetic_dng(28, 12, 1, None);
+        let file = TempDng::new("mutate", &bytes_a);
+        let path = file.0.to_str().unwrap();
+        let first = prepare_display(path).unwrap();
+        assert_eq!((first.width, first.height), (20, 12));
+
+        fs::write(&file.0, &bytes_b).unwrap();
+        // Windows 上某些文件系统 mtime 粒度较粗，显式推进 mtime 确保指纹变化
+        let future = std::time::SystemTime::now() + std::time::Duration::from_secs(2);
+        filetime_set(&file.0, future);
+        let second = prepare_display(path).unwrap();
+        assert_eq!((second.width, second.height), (28, 12));
+        assert_ne!(first.path, second.path);
+    }
+
+    fn filetime_set(path: &Path, mtime: std::time::SystemTime) {
+        let file = fs::OpenOptions::new().write(true).open(path).unwrap();
+        let times = fs::FileTimes::new().set_modified(mtime);
+        file.set_times(times).unwrap();
+    }
+
+    #[test]
+    fn dng_decode_and_image_dims_work_via_content_sniffing() {
+        // 伪装成 .jpg 的 DNG：image_dims 与 decode_image 按内容识别，不依赖扩展名
+        let bytes = build_synthetic_dng(24, 16, 6, None);
+        let seq = UNIQUE.fetch_add(1, AtomicOrdering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "hive-dng-misnamed-{}-{}.jpg",
+            std::process::id(),
+            seq
+        ));
+        fs::write(&path, &bytes).unwrap();
+        let p = path.to_str().unwrap();
+        let dims = tauri::async_runtime::block_on(crate::image_dims(p.to_string())).unwrap();
+        assert_eq!(dims, (16, 24));
+        let decoded = crate::decode_image(p).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (24, 16));
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn malformed_dng_returns_err_without_panic() {
+        for (label, bytes) in [
+            ("empty", &[][..]),
+            ("short", &b"II*\0\x08"[..]),
+            ("garbage", &[0xA5; 128][..]),
+        ] {
+            let file = TempDng::new(label, bytes);
+            assert!(decode_for_convert(file.0.to_str().unwrap()).is_err());
+            assert!(prepare_display(file.0.to_str().unwrap()).is_err());
+        }
+        let truncated = TempDng::new("truncated", &build_synthetic_dng(24, 16, 1, None)[..64]);
+        assert!(decode_for_convert(truncated.0.to_str().unwrap()).is_err());
+    }
+
+    /// 本地样本测试：CI 无 frame_02.dng，默认忽略；本地用 `cargo test -- --ignored` 运行。
+    #[test]
+    #[ignore]
+    fn sample_frame_02_dng_decodes() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../frame_02.dng");
+        assert!(path.exists(), "sample missing: {}", path.display());
+        let p = path.to_str().unwrap();
+        let source = RawSource::new(&path).unwrap();
+        let embedded = extract_embedded_preview(&source);
+        println!(
+            "sample embedded preview: {:?} (path taken: {})",
+            embedded.as_ref().map(|i| (i.width(), i.height())),
+            if embedded
+                .as_ref()
+                .is_some_and(|i| i.width().max(i.height()) >= MIN_VIEWER_PREVIEW_EDGE)
+            {
+                "embedded"
+            } else {
+                "full RAW develop"
+            }
+        );
+        drop(source);
+
+        let t0 = std::time::Instant::now();
+        let display = prepare_display(p).unwrap();
+        println!(
+            "sample display: {}x{} in {:?} -> {}",
+            display.width,
+            display.height,
+            t0.elapsed(),
+            display.path
+        );
+        assert_eq!((display.width, display.height), (4080, 3056));
+        assert_eq!(prepare_display(p).unwrap(), display);
+        let dims = tauri::async_runtime::block_on(crate::image_dims(p.to_string())).unwrap();
+        assert_eq!(dims, (4080, 3056));
+
+        let t1 = std::time::Instant::now();
+        let (img, needs_exif) = decode_for_convert(p).unwrap();
+        assert!(needs_exif);
+        println!(
+            "sample convert decode: {}x{} in {:?}",
+            img.width(),
+            img.height(),
+            t1.elapsed()
+        );
+        assert_eq!((img.width(), img.height()), (4080, 3056));
+        let orientation = crate::read_orientation(p);
+        let exif = crate::read_exif(p.to_string()).unwrap();
+        println!(
+            "sample exif orientation: {}, tags: {}",
+            orientation,
+            exif.len()
+        );
+        assert_eq!(orientation, 1);
+        assert!(!exif.is_empty());
+    }
+}

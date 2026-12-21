@@ -79,6 +79,9 @@
             <desktop5:ItemType Type=".avif">
               <desktop5:Verb Id="HiveViewerOpen" Clsid="564DF141-C207-46B0-9E42-638B78B4C1CA" />
             </desktop5:ItemType>
+            <desktop5:ItemType Type=".dng">
+              <desktop5:Verb Id="HiveViewerOpen" Clsid="564DF141-C207-46B0-9E42-638B78B4C1CA" />
+            </desktop5:ItemType>
           </desktop4:FileExplorerContextMenus>
         </desktop4:Extension>
       </Extensions>

@@ -46,6 +46,7 @@
   WriteRegStr HKCR "Applications\${exe}\SupportedTypes" ".webp" ""
   WriteRegStr HKCR "Applications\${exe}\SupportedTypes" ".bmp" ""
   WriteRegStr HKCR "Applications\${exe}\SupportedTypes" ".avif" ""
+  WriteRegStr HKCR "Applications\${exe}\SupportedTypes" ".dng" ""
 !macroend
 
 !macro NSIS_HOOK_POSTINSTALL
@@ -59,6 +60,7 @@
   !insertmacro RegisterExtension "$INSTDIR\hive-viewer.exe" "webp" "HiveViewer.WebP"
   !insertmacro RegisterExtension "$INSTDIR\hive-viewer.exe" "bmp" "HiveViewer.BMP"
   !insertmacro RegisterExtension "$INSTDIR\hive-viewer.exe" "avif" "HiveViewer.AVIF"
+  !insertmacro RegisterExtension "$INSTDIR\hive-viewer.exe" "dng" "HiveViewer.DNG"
 
   ; Register the sparse identity package so the app appears in the Windows 11
   ; context menu. Non-fatal on failure: the classic registrations above still work.
@@ -86,6 +88,7 @@
   !insertmacro UnregisterExtension "webp" "HiveViewer.WebP"
   !insertmacro UnregisterExtension "bmp" "HiveViewer.BMP"
   !insertmacro UnregisterExtension "avif" "HiveViewer.AVIF"
+  !insertmacro UnregisterExtension "dng" "HiveViewer.DNG"
 
   DeleteRegKey HKCR "HiveViewer.JPEG"
   DeleteRegKey HKCR "HiveViewer.PNG"
@@ -93,6 +96,7 @@
   DeleteRegKey HKCR "HiveViewer.WebP"
   DeleteRegKey HKCR "HiveViewer.BMP"
   DeleteRegKey HKCR "HiveViewer.AVIF"
+  DeleteRegKey HKCR "HiveViewer.DNG"
 
   ; Remove application registration.
   DeleteRegKey HKCR "Applications\hive-viewer.exe"

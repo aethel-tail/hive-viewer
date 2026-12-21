@@ -16,6 +16,7 @@ export interface FolderContent {
 
 type ZoomMode = "fit" | "width" | "custom" | "dual-ltr" | "dual-rtl";
 type Size = { w: number; h: number };
+type DngDisplayResult = { path: string; width: number; height: number };
 type SlideshowOrder = "loop" | "random";
 type SlideshowEffect = "none" | "flip" | "fade" | "slide";
 type EndReachAction = "loop" | "none" | "ask";
@@ -250,7 +251,8 @@ export const useViewerStore = defineStore("viewer", () => {
   }
 
   // 读取图片尺寸：优先让后端只读文件头（含 EXIF 方向校正），
-  // 避免为了量尺寸把整图解码一遍；后端失败时回退到 <img> 探测。
+  // 避免为了量尺寸把整图解码一遍；DNG 在 image_dims 内复用 prepare_dng 的显示位图尺寸；
+  // 后端失败时回退到 <img> 探测。
   async function measure(uri: string, path: string): Promise<Size> {
     const cached = sizeCache[path];
     if (cached) {
@@ -284,8 +286,24 @@ export const useViewerStore = defineStore("viewer", () => {
     });
   }
 
+  function isDngPath(path: string): boolean {
+    return /\.dng$/i.test(path);
+  }
+
   // 取可加载 URL（asset 协议，WebView2 直接流式读文件，免 base64 大字符串 IPC），并确保 sizeCache 有该图尺寸。
+  // DNG 走 prepare_dng：优先内嵌预览、否则完整 RAW 显影，得到已校正方向的缓存 JPEG 与实际位图尺寸，
+  // 写入同一组 uriCache/sizeCache，后续双页、缩放、幻灯片、hqDownscale 与普通格式完全一致。
+  // 每次进入都询问后端（命中后端 LRU 仅一次轻量 IPC），以便磁盘缓存回收后自愈、源文件改动后自动失效。
   async function fetchAndMeasure(path: string): Promise<{ uri: string; size: Size }> {
+    if (isDngPath(path)) {
+      const res = await invoke<DngDisplayResult>("prepare_dng", { path });
+      const uri = convertFileSrc(res.path);
+      const size = { w: res.width, h: res.height };
+      uriCache[path] = uri;
+      sizeCache[path] = size;
+      touchCache(path);
+      return { uri, size };
+    }
     let uri = uriCache[path];
     if (!uri) {
       uri = convertFileSrc(path);

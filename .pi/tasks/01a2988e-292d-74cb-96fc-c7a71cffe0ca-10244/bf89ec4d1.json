@@ -1,0 +1,25 @@
+{
+  "id": "bf89ec4d1",
+  "name": "打开优化后 DNG 预览",
+  "command": "pnpm tauri dev -- D:\\Dev\\hive-viewer\\frame_02.dng",
+  "status": "completed",
+  "outputPath": ".pi\\tasks\\01a2988e-292d-74cb-96fc-c7a71cffe0ca-10244\\bf89ec4d1.output",
+  "cwd": "D:\\Dev\\hive-viewer",
+  "startTime": 1797861554259,
+  "endTime": 1797861622369,
+  "exitCode": 0,
+  "signal": null,
+  "pid": 9852,
+  "bytesWritten": 852,
+  "isAgent": false,
+  "surviveReload": false,
+  "notified": true,
+  "notifyOnCompletion": true,
+  "triggerOnCompletion": true,
+  "shellPolicy": {
+    "policy": "cmd",
+    "executable": "C:\\Windows\\system32\\cmd.exe",
+    "argvPrefix": ["/d", "/s", "/c"],
+    "dialect": "cmd"
+  }
+}

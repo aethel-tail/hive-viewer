@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fs;
-use std::io::Read;
+use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -11,7 +11,9 @@ use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 use tauri_plugin_store::StoreExt;
 
-const IMAGE_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "gif", "webp", "bmp", "avif"];
+mod dng;
+
+const IMAGE_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "gif", "webp", "bmp", "avif", "dng"];
 
 static INITIAL_FILE: Mutex<Option<String>> = Mutex::new(None);
 /// 转换窗口的待处理路径：创建/通知前先写入，前端挂载后 drain，
@@ -120,8 +122,9 @@ fn trim_leading_zeros(digits: &[u8]) -> &[u8] {
 mod tests {
     use super::{
         avif_container_orientation, avif_exif_orientation, convert_request, decode_image,
-        image_dims, is_convert_invocation, is_owned_convert_list, merge_convert_patch, natural_cmp,
-        process_image, read_convert_list, read_orientation, ConvertOptions,
+        has_image_extension, image_dims, is_convert_invocation, is_owned_convert_list,
+        merge_convert_patch, natural_cmp, process_image, read_convert_list, read_orientation,
+        ConvertOptions,
     };
     use image::{DynamicImage, ImageFormat};
     use std::cmp::Ordering;
@@ -207,6 +210,20 @@ mod tests {
         assert_eq!(convert_request(&argv(&["app.exe", "--convert-list"])), None);
         assert_eq!(convert_request(&argv(&["app.exe", "a.png"])), None);
         assert_eq!(convert_request(&argv(&[])), None);
+    }
+
+    #[test]
+    fn dng_extension_is_supported_case_insensitively_without_other_raws() {
+        for name in ["a.dng", "b.DNG", "c.DnG"] {
+            assert!(has_image_extension(Path::new(name)), "{} should be supported", name);
+        }
+        for name in ["a.nef", "b.cr2", "c.cr3", "d.arw", "e.raf", "f.orf", "g.rw2"] {
+            assert!(!has_image_extension(Path::new(name)), "{} must stay unsupported", name);
+        }
+        assert_eq!(
+            convert_request(&argv(&["app.exe", "--convert", "shot.DNG", "notes.txt", "raw.nef"])),
+            Some(vec!["shot.DNG".to_string()])
+        );
     }
 
     #[test]
@@ -636,6 +653,10 @@ fn read_exif(path: String) -> Result<HashMap<String, String>, String> {
 #[tauri::command]
 async fn image_dims(path: String) -> Result<(u32, u32), String> {
     tauri::async_runtime::spawn_blocking(move || {
+        if dng::is_dng(Path::new(&path)) {
+            let display = dng::prepare_display(&path)?;
+            return Ok((display.width, display.height));
+        }
         let (w, h) = image::ImageReader::open(&path)
             .map_err(|e| format!("打开图片失败: {}", e))?
             .with_guessed_format()
@@ -889,6 +910,9 @@ fn decode_image(path: &str) -> Result<DynamicImage, String> {
     if is_animated_avif(path) {
         return Err("暂不支持动画 AVIF（avis），请先转换为静态图片".to_string());
     }
+    if dng::is_dng(Path::new(path)) {
+        return dng::decode_for_convert(path).map(|(img, _)| img);
+    }
     let reader = image::ImageReader::open(path)
         .map_err(|e| format!("打开图片失败: {}", e))?
         .with_guessed_format()
@@ -903,10 +927,20 @@ fn decode_image(path: &str) -> Result<DynamicImage, String> {
     })
 }
 
+/// 转换与代理预览共用的解码入口；DNG 回退到内嵌预览时，预览已校正方向。
+fn decode_for_processing(path: &str) -> Result<(DynamicImage, bool), String> {
+    if dng::is_dng(Path::new(path)) {
+        dng::decode_for_convert(path)
+    } else {
+        decode_image(path).map(|img| (img, true))
+    }
+}
+
 /// 解码 → 旋转 → 缩放/裁剪，转换与预览共用同一条管线
 fn process_image(path: &str, o: &ConvertOptions) -> Result<DynamicImage, String> {
-    let img = decode_image(path)?;
+    let (img, apply_exif) = decode_for_processing(path)?;
     let img = match o.rotation.as_str() {
+        "exif" if !apply_exif => img,
         "exif" => exif_rotate(img, path),
         "cw90" => img.rotate90(),
         "ccw90" => img.rotate270(),
@@ -925,9 +959,15 @@ fn encode_image(img: DynamicImage, o: &ConvertOptions, out: &PathBuf) -> Result<
         return fs::write(out, &*mem).map_err(|e| format!("写入失败: {}", e));
     }
     let mut file = fs::File::create(out).map_err(|e| format!("创建文件失败: {}", e))?;
+    if o.format == "jpg" {
+        // image 的 JPEG 编码器会产生大量小写入；直接写 File 在 Windows 上会被系统调用拖慢。
+        let mut writer = BufWriter::new(file);
+        DynamicImage::ImageRgb8(img.into_rgb8())
+            .write_with_encoder(image::codecs::jpeg::JpegEncoder::new_with_quality(&mut writer, q))
+            .map_err(|e| format!("编码失败: {}", e))?;
+        return writer.flush().map_err(|e| format!("写入失败: {}", e));
+    }
     let result = match o.format.as_str() {
-        "jpg" => DynamicImage::ImageRgb8(img.into_rgb8())
-            .write_with_encoder(image::codecs::jpeg::JpegEncoder::new_with_quality(file, q)),
         "png" => img.write_with_encoder(image::codecs::png::PngEncoder::new(file)),
         "bmp" => DynamicImage::ImageRgb8(img.into_rgb8())
             .write_with_encoder(image::codecs::bmp::BmpEncoder::new(&mut file)),
@@ -1017,6 +1057,15 @@ fn update_convert_settings(
     Ok(merged)
 }
 
+/// 主查看器的 DNG 显示准备：优先内嵌预览，否则完整 RAW 显影；
+/// 输出已按方向校正的缓存 JPEG 路径 + 实际位图尺寸，前端通过 convertFileSrc 加载。
+#[tauri::command]
+async fn prepare_dng(path: String) -> Result<dng::DngDisplay, String> {
+    tauri::async_runtime::spawn_blocking(move || dng::prepare_display(&path))
+        .await
+        .map_err(|e| format!("准备 DNG 显示失败: {}", e))?
+}
+
 #[tauri::command]
 async fn convert_image(path: String, options: ConvertOptions, output_dir: String) -> Result<String, String> {
     // 解码/编码是纯 CPU 重活 → blocking 线程池，不占 async worker
@@ -1057,9 +1106,9 @@ fn get_proxy(path: &str) -> Result<(u32, u32, u32, Arc<DynamicImage>), String> {
         guard.insert(0, entry);
         return Ok(res);
     }
-    let img = decode_image(path)?;
+    let (img, apply_exif) = decode_for_processing(path)?;
     let (src_w, src_h) = (img.width(), img.height());
-    let orientation = read_orientation(path);
+    let orientation = if apply_exif { read_orientation(path) } else { 1 };
     let proxy = Arc::new(img.resize(1200, 1200, FilterType::Triangle));
     guard.insert(
         0,
@@ -1167,9 +1216,11 @@ async fn preview_convert(path: String, options: ConvertOptions) -> Result<Previe
         );
         let out = std::env::temp_dir().join(name);
         let file = fs::File::create(&out).map_err(|e| format!("创建预览失败: {}", e))?;
+        let mut writer = BufWriter::new(file);
         DynamicImage::ImageRgb8(img.into_rgb8())
-            .write_with_encoder(image::codecs::jpeg::JpegEncoder::new_with_quality(file, 75))
+            .write_with_encoder(image::codecs::jpeg::JpegEncoder::new_with_quality(&mut writer, 75))
             .map_err(|e| format!("预览编码失败: {}", e))?;
+        writer.flush().map_err(|e| format!("预览写入失败: {}", e))?;
         if let Ok(mut files) = PREVIEW_FILES.lock() {
             files.push(out.clone());
             while files.len() > 2 {
@@ -1608,6 +1659,7 @@ pub fn run() {
             take_pending_convert,
             read_exif,
             image_dims,
+            prepare_dng,
             update_convert_settings,
             convert_image,
             preview_convert,

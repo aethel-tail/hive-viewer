@@ -84,6 +84,13 @@
         "description": "AVIF image file",
         "role": "Viewer",
         "mimeType": "image/avif"
+      },
+      {
+        "ext": ["dng"],
+        "name": "DNG Image",
+        "description": "Adobe Digital Negative image file",
+        "role": "Viewer",
+        "mimeType": "image/x-adobe-dng"
       }
     ],
     "windows": {

@@ -10,7 +10,8 @@ Hive Viewer（蜂巢看图）是一个面向 Windows 的极简桌面图片浏览
 
 **浏览**
 
-- 支持 `jpg` `jpeg` `png` `gif` `webp` `bmp` `avif`，目录内按自然顺序排序（`1, 2, 10` 而不是 `1, 10, 2`）
+- 支持 `jpg` `jpeg` `png` `gif` `webp` `bmp` `avif` `dng`，目录内按自然顺序排序（`1, 2, 10` 而不是 `1, 10, 2`）
+- DNG（Adobe Digital Negative）：浏览时优先提取相机内嵌预览（无可用大预览时用纯 Rust 的 `rawler` 完整显影），自动按 EXIF 方向校正，显示尺寸以实际位图为准；也可作为格式转换的输入（完整 RAW 解码 + PPG 去马赛克）
 - 打开方式：按钮选择文件 / 文件夹、把文件拖进窗口、从资源管理器「打开方式」打开、命令行传入路径
 - 双缓冲渲染：新图解码完成后再切换，上一张保持可见，翻页不闪黑
 - 适配窗口/缩小时的大图会按显示分辨率做高画质重采样（大倍率缩小时为分步预滤波 + Lanczos3 收尾），观感比浏览器默认缩放更锐利；生成在后台完成，不影响翻页与缩放流畅度
@@ -61,12 +62,12 @@ Hive Viewer（蜂巢看图）是一个面向 Windows 的极简桌面图片浏览
 
 ### 从源码构建
 
-| 前置依赖                    | 要求                                                |
-| --------------------------- | --------------------------------------------------- |
-| Node.js                     | 20.19+ 或 22.12+（Vite 8 要求）                     |
-| pnpm                        | 10（仓库通过 `packageManager` 锁定版本）            |
-| Rust                        | stable，≥ 1.77.2（Tauri 2.11 的 MSRV），MSVC 工具链 |
-| Visual Studio 2022 生成工具 | 「使用 C++ 的桌面开发」工作负载 + Windows SDK       |
+| 前置依赖                    | 要求                                            |
+| --------------------------- | ----------------------------------------------- |
+| Node.js                     | 20.19+ 或 22.12+（Vite 8 要求）                 |
+| pnpm                        | 10（仓库通过 `packageManager` 锁定版本）        |
+| Rust                        | stable，≥ 1.89（`rawler` 的 MSRV），MSVC 工具链 |
+| Visual Studio 2022 生成工具 | 「使用 C++ 的桌面开发」工作负载 + Windows SDK   |
 
 ```bash
 pnpm install
@@ -159,10 +160,11 @@ pnpm exec oxfmt .
 
 - 仅支持 Windows；右键菜单扩展依赖 Windows 11 的稀疏包（sparse package）机制
 - 右键菜单需要在安装版中注册（开发环境不可用），且注册需要管理员权限
-- 仓库暂无端到端测试（仅有 20 个 Rust 单元测试）
+- 仓库暂无端到端测试（29 个 Rust 单元测试 + 1 个默认忽略的本地 `frame_02.dng` 样本测试，可用 `cargo test -- --ignored` 运行）
+- DNG 仅支持浏览与作为转换输入（输出仍为 AVIF / WebP / JPEG / PNG / BMP），不开放 NEF / CR2 / ARW 等其它 RAW 扩展名
 
 ## 许可证
 
 [MIT](LICENSE) © 2026 aethel-tail
 
-发行版包含第三方组件（re_rav1d、mp4parse、Tauri 等），其许可证与版权声明见 [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)，该文件随安装包一同分发。
+发行版包含第三方组件（re_rav1d、mp4parse、rawler、Tauri 等），其许可证与版权声明见 [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)，该文件随安装包一同分发。
