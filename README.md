@@ -62,12 +62,12 @@ Hive Viewer（蜂巢看图）是一个面向 Windows 的极简桌面图片浏览
 
 ### 从源码构建
 
-| 前置依赖                    | 要求                                            |
-| --------------------------- | ----------------------------------------------- |
-| Node.js                     | 20.19+ 或 22.12+（Vite 8 要求）                 |
-| pnpm                        | 10（仓库通过 `packageManager` 锁定版本）        |
-| Rust                        | stable，≥ 1.89（`rawler` 的 MSRV），MSVC 工具链 |
-| Visual Studio 2022 生成工具 | 「使用 C++ 的桌面开发」工作负载 + Windows SDK   |
+| 前置依赖                    | 要求                                                               |
+| --------------------------- | ------------------------------------------------------------------ |
+| Node.js                     | ^22.22.2、^24.15.0 或 >=26.0.0（Stylelint 18 要求；亦满足 Vite 8） |
+| pnpm                        | 10（仓库通过 `packageManager` 锁定版本）                           |
+| Rust                        | stable，≥ 1.94（`tauri-plugin-dialog` 2.9 的 MSRV），MSVC 工具链   |
+| Visual Studio 2022 生成工具 | 「使用 C++ 的桌面开发」工作负载 + Windows SDK                      |
 
 ```bash
 pnpm install

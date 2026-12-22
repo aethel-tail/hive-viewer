@@ -40,8 +40,8 @@ struct OpenCommand;
 struct ConvertCommand;
 
 #[implement(IEnumExplorerCommand)]
+// windows-core 0.101 的接口指针非 Send/Sync；子命令固定且轻量，按需构造而不在枚举器里持有。
 struct CommandEnumerator {
-    items: Vec<IExplorerCommand>,
     pos: AtomicU32,
 }
 
@@ -165,7 +165,10 @@ impl IExplorerCommand_Impl for HiveViewerCommand_Impl {
     }
 
     fn EnumSubCommands(&self) -> Result<IEnumExplorerCommand> {
-        Ok(CommandEnumerator { items: sub_commands(), pos: AtomicU32::new(0) }.into())
+        Ok(CommandEnumerator {
+            pos: AtomicU32::new(0),
+        }
+        .into())
     }
 }
 
@@ -253,10 +256,11 @@ impl IEnumExplorerCommand_Impl for CommandEnumerator_Impl {
         if out.is_null() {
             return E_POINTER;
         }
+        let items = sub_commands();
         let mut n = 0u32;
         while n < celt {
             let pos = self.pos.load(Ordering::Relaxed) as usize;
-            let Some(item) = self.items.get(pos) else { break };
+            let Some(item) = items.get(pos) else { break };
             unsafe { *out.add(n as usize) = Some(item.clone()) };
             self.pos.store(pos as u32 + 1, Ordering::Relaxed);
             n += 1;
@@ -264,13 +268,18 @@ impl IEnumExplorerCommand_Impl for CommandEnumerator_Impl {
         if !fetched.is_null() {
             unsafe { *fetched = n };
         }
-        if n == celt { S_OK } else { S_FALSE }
+        if n == celt {
+            S_OK
+        } else {
+            S_FALSE
+        }
     }
 
     fn Skip(&self, celt: u32) -> Result<()> {
+        let total = sub_commands().len() as u32;
         let pos = self.pos.fetch_add(celt, Ordering::Relaxed) + celt;
-        if pos >= self.items.len() as u32 {
-            self.pos.store(self.items.len() as u32, Ordering::Relaxed);
+        if pos >= total {
+            self.pos.store(total, Ordering::Relaxed);
             return Err(S_FALSE.into());
         }
         Ok(())
@@ -283,7 +292,6 @@ impl IEnumExplorerCommand_Impl for CommandEnumerator_Impl {
 
     fn Clone(&self) -> Result<IEnumExplorerCommand> {
         Ok(CommandEnumerator {
-            items: sub_commands(),
             pos: AtomicU32::new(self.pos.load(Ordering::Relaxed)),
         }
         .into())
@@ -372,7 +380,7 @@ fn exe_path() -> Result<PathBuf> {
         let mut buf = vec![0u16; 260];
         let len = GetModuleFileNameW(Some(hmodule), &mut buf);
         if len == 0 {
-            return Err(Error::from_win32());
+            return Err(Error::from_thread());
         }
         let dll_path = PathBuf::from(String::from_utf16_lossy(&buf[..len as usize]));
         Ok(dll_path.with_file_name("hive-viewer.exe"))
