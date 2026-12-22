@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { ref, reactive, computed, watch, onMounted, onUnmounted } from "vue";
+import { ref, reactive, computed, watch, onMounted, onUnmounted, nextTick } from "vue";
+import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { useViewerStore } from "@/stores/viewer";
-import { hqDownscale } from "@/hqDownscale";
 import { t } from "@/i18n";
 
 const ZOOM_STEP = 25; // 固定档位步长（%）
@@ -9,11 +9,12 @@ const ZOOM_MIN = 25;
 const ZOOM_MAX = 3200;
 const WHEEL_COOLDOWN_MS = 33;
 const HQ_DEBOUNCE_MS = 150; // 高画质位图重生成防抖（缩放/窗口停稳后执行）
+const TAURI_AVAILABLE = "__TAURI_INTERNALS__" in window;
 
 type Size = { w: number; h: number };
 
-// 高画质降采样位图：显示 canvas 的 backing 尺寸（设备像素）
-type HqBitmap = { w: number; h: number };
+// 高画质降采样位图：w/h 为 backing 像素尺寸；uri 存在时表示原生缓存图（直接用 <img> 显示）
+type HqBitmap = { w: number; h: number; uri?: string };
 
 // 双层交叉缓冲：front 在显示，back 在加载；back 全部 img load 完成后才翻转，
 // 翻转前旧图始终完整可见 → 任何加载耗时不黑屏。翻转后清空 back（释放解码内存）。
@@ -218,8 +219,58 @@ async function runHq(i: number) {
     if (src.toLowerCase().endsWith(".gif")) {
       continue; // 动图交给 <img> 播放，静态位图会定格
     }
+    // 优先走原生 prepare_hq：HDR/高位深源直接产出缓存文件，避免经过 8bit canvas 丢 HDR。
+    // 注意：原生缓存返回后必须直接用 <img> 显示，禁止再 drawImage 进 8bit 2D canvas。
+    let nativeHq: { path: string; width: number; height: number } | null = null;
+    try {
+      nativeHq = TAURI_AVAILABLE
+        ? await invoke<{ path: string; width: number; height: number } | null>("prepare_hq", {
+            path: src,
+            targetW: t.w,
+            targetH: t.h,
+            algorithm: alg,
+          })
+        : null;
+    } catch {
+      // 原生命令抛错：保持原 <img>，不退回已知会丢 HDR 的旧 canvas 路径
+      if (token !== hqTokens[i] || L.uri !== uri) {
+        return;
+      }
+      if (!L.hq[t.which]) {
+        releaseHqPage(i, t.which);
+      }
+      continue;
+    }
+    if (token !== hqTokens[i] || L.uri !== uri) {
+      return; // 已过期（换图或重新调度）
+    }
+    if (nativeHq) {
+      const assetUrl = convertFileSrc(nativeHq.path);
+      try {
+        const cacheImg = new Image();
+        cacheImg.crossOrigin = "anonymous";
+        cacheImg.src = assetUrl;
+        await cacheImg.decode(); // 模板随后以相同 URL/CORS 模式命中已解码缓存
+      } catch {
+        if (token !== hqTokens[i] || L.uri !== uri) {
+          return;
+        }
+        if (!L.hq[t.which]) {
+          releaseHqPage(i, t.which);
+        }
+        continue;
+      }
+      if (token !== hqTokens[i] || L.uri !== uri) {
+        return; // decode 期间已过期
+      }
+      L.hq[t.which] = { w: nativeHq.width, h: nativeHq.height, uri: assetUrl };
+      continue;
+    }
+
+    // 原生返回 null（普通 SDR 等）：走旧 canvas 降采样路径
     let result: HTMLCanvasElement | null = null;
     try {
+      const { hqDownscale } = await import("@/hqDownscale");
       result = await hqDownscale(img, t.w, t.h, alg);
     } catch {
       result = null;
@@ -231,6 +282,14 @@ async function runHq(i: number) {
       // 不适用（同尺寸/超预算）或失败：退回 <img>
       releaseHqPage(i, t.which);
       continue;
+    }
+    if (!hqCanvasEls.get(`${i}:${t.which}`) && L.hq[t.which]?.uri) {
+      // 之前显示的是原生缓存 <img>（canvas 被 v-else 卸载）：先切回 canvas 分支并等挂载
+      L.hq[t.which] = { w: result.width, h: result.height };
+      await nextTick();
+      if (token !== hqTokens[i] || L.uri !== uri) {
+        return;
+      }
     }
     const el = hqCanvasEls.get(`${i}:${t.which}`);
     const ctx = el?.getContext("2d");
@@ -657,7 +716,18 @@ defineExpose({
           @load="onLayerImgDone(i, 0, $event)"
           @error="onLayerImgDone(i, 0, $event)"
         />
+        <!-- 原生缓存必须直接 <img> 显示，禁止画进 8bit 2D canvas 丢 HDR；v-if/v-else + key 防止元素复用 -->
+        <img
+          v-if="L.hq[0]?.uri"
+          key="hq-cache-0"
+          class="page hq-cv"
+          crossorigin="anonymous"
+          :src="L.hq[0]?.uri"
+          :style="dualStyleFor(L, 0)"
+        />
         <canvas
+          v-else
+          key="hq-canvas-0"
           v-show="L.hq[0]"
           :ref="(el) => hqRef(i, 0, el)"
           class="page hq-cv"
@@ -672,7 +742,17 @@ defineExpose({
           @load="onLayerImgDone(i, 1, $event)"
           @error="onLayerImgDone(i, 1, $event)"
         />
+        <img
+          v-if="L.hq[1]?.uri"
+          key="hq-cache-1"
+          class="page hq-cv"
+          crossorigin="anonymous"
+          :src="L.hq[1]?.uri"
+          :style="dualStyleFor(L, 1)"
+        />
         <canvas
+          v-else
+          key="hq-canvas-1"
           v-show="L.hq[1]"
           :ref="(el) => hqRef(i, 1, el)"
           class="page hq-cv"
@@ -689,7 +769,18 @@ defineExpose({
           @load="onLayerImgDone(i, 0, $event)"
           @error="onLayerImgDone(i, 0, $event)"
         />
+        <img
+          v-if="L.hq[0]?.uri"
+          key="hq-cache-0"
+          class="hq-cv"
+          crossorigin="anonymous"
+          :src="L.hq[0]?.uri"
+          :class="{ 'no-anim': i !== activeIdx }"
+          :style="hqSingleStyle(L)"
+        />
         <canvas
+          v-else
+          key="hq-canvas-0"
           v-show="L.hq[0]"
           :ref="(el) => hqRef(i, 0, el)"
           class="hq-cv"

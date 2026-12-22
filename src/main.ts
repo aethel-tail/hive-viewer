@@ -3,7 +3,6 @@ import { createPinia } from "pinia";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { setSettingsReadOnly } from "./stores/viewer";
 import App from "./App.vue";
-import ConvertWindow from "./ConvertWindow.vue";
 
 import "./styles/modern-normalize.css";
 import "./styles/global.css";
@@ -21,11 +20,13 @@ if (isConvert) {
   setSettingsReadOnly();
 }
 
-function bootstrap() {
-  const app = createApp(isConvert ? ConvertWindow : App);
+async function bootstrap() {
+  // 主窗口使用静态根组件，消除动态导入瀑布；仅转换窗口按需加载。
+  const RootComponent = isConvert ? (await import("./ConvertWindow.vue")).default : App;
+  const app = createApp(RootComponent);
   app.use(createPinia());
   // 不等待 settingsReady：主题/语言/字体已由 Rust 启动快照预置，其余设置异步加载并以 *Edited 守卫保护。
   app.mount("#app");
 }
 
-bootstrap();
+void bootstrap();

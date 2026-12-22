@@ -12,6 +12,7 @@ use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 use tauri_plugin_store::StoreExt;
 
 mod dng;
+mod hq;
 mod self_update;
 
 const IMAGE_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "gif", "webp", "bmp", "avif", "dng"];
@@ -569,15 +570,20 @@ mod tests {
 
     #[test]
     fn startup_background_and_language_follow_theme_and_locale() {
-        assert_eq!(theme_background("light"), tauri::window::Color(255, 251, 240, 255));
-        assert_eq!(theme_background("warm"), tauri::window::Color(255, 246, 226, 255));
-        assert_eq!(theme_background("night"), tauri::window::Color(30, 36, 48, 255));
-        assert_eq!(theme_background("forest"), tauri::window::Color(242, 248, 240, 255));
-        assert_eq!(theme_background("ocean"), tauri::window::Color(239, 247, 251, 255));
-        assert_eq!(theme_background("sakura"), tauri::window::Color(253, 243, 246, 255));
-        assert_eq!(theme_background("graphite"), tauri::window::Color(244, 244, 245, 255));
-        assert_eq!(theme_background("dark"), tauri::window::Color(20, 20, 22, 255));
-        assert_eq!(theme_background("system"), tauri::window::Color(20, 20, 22, 255));
+        let light_bg = tauri::window::Color(255, 251, 240, 255);
+        let dark_bg = tauri::window::Color(20, 20, 22, 255);
+        assert_eq!(theme_background("light", false), light_bg);
+        assert_eq!(theme_background("light", true), light_bg);
+        assert_eq!(theme_background("warm", false), tauri::window::Color(255, 246, 226, 255));
+        assert_eq!(theme_background("night", true), tauri::window::Color(30, 36, 48, 255));
+        assert_eq!(theme_background("forest", false), tauri::window::Color(242, 248, 240, 255));
+        assert_eq!(theme_background("ocean", false), tauri::window::Color(239, 247, 251, 255));
+        assert_eq!(theme_background("sakura", false), tauri::window::Color(253, 243, 246, 255));
+        assert_eq!(theme_background("graphite", false), tauri::window::Color(244, 244, 245, 255));
+        assert_eq!(theme_background("dark", true), dark_bg);
+        assert_eq!(theme_background("dark", false), dark_bg);
+        assert_eq!(theme_background("system", true), light_bg);
+        assert_eq!(theme_background("system", false), dark_bg);
         assert_eq!(sanitize_language(Some("ja")), "ja");
         assert_eq!(sanitize_language(Some("fr")), "zh-CN");
         assert_eq!(sanitize_language(None), "zh-CN");
@@ -1510,7 +1516,7 @@ impl StartupGeneralSettings {
             theme,
             language,
             font_family,
-            background: theme_background(theme),
+            background: theme_background(theme, system_uses_light_theme()),
         }
     }
 
@@ -1542,8 +1548,8 @@ fn sanitize_language(language: Option<&str>) -> &'static str {
 }
 
 /// 各主题 --bg 对应的 WebView 背景色（覆盖 HTML 解析前的原生白底）。
-/// system 不引入注册表/命令依赖，取默认深色 #141416；系统浅色由 index.html 内联媒体查询立即覆盖。
-fn theme_background(theme: &str) -> tauri::window::Color {
+/// system 跟随当前系统明暗（与 index.html 的 prefers-color-scheme 一致），避免原生深底到浅色 UI 的黑闪。
+fn theme_background(theme: &str, system_light: bool) -> tauri::window::Color {
     match theme {
         "light" => tauri::window::Color(255, 251, 240, 255),
         "warm" => tauri::window::Color(255, 246, 226, 255),
@@ -1552,8 +1558,25 @@ fn theme_background(theme: &str) -> tauri::window::Color {
         "ocean" => tauri::window::Color(239, 247, 251, 255),
         "sakura" => tauri::window::Color(253, 243, 246, 255),
         "graphite" => tauri::window::Color(244, 244, 245, 255),
+        "system" if system_light => tauri::window::Color(255, 251, 240, 255),
         _ => tauri::window::Color(20, 20, 22, 255),
     }
+}
+
+/// 同步读取当前用户 AppsUseLightTheme（非 0 = 浅色，0 = 深色）；
+/// 读取失败回退浅色 #fffbf0 对应的 true，与 index.html 默认底色一致。
+#[cfg(windows)]
+fn system_uses_light_theme() -> bool {
+    winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
+        .open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize")
+        .and_then(|key| key.get_value::<u32, _>("AppsUseLightTheme"))
+        .map(|value| value != 0)
+        .unwrap_or(true)
+}
+
+#[cfg(not(windows))]
+fn system_uses_light_theme() -> bool {
+    true
 }
 
 /// 读取上次退出时的主窗口状态（键缺失 / 非法值都按普通窗口化处理）。
@@ -1806,6 +1829,7 @@ pub fn run() {
             read_exif,
             image_dims,
             prepare_dng,
+            hq::prepare_hq,
             update_convert_settings,
             convert_image,
             preview_convert,

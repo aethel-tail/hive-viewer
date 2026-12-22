@@ -18,7 +18,10 @@ use image::{DynamicImage, ImageFormat};
 use rawler::decoders::{Orientation, RawDecodeParams};
 use rawler::formats::tiff::reader::TiffReader;
 use rawler::formats::tiff::GenericTiffReader;
+use rawler::imgop::chromatic_adaption::adapt_bradford;
 use rawler::imgop::develop::RawDevelop;
+use rawler::imgop::matrix::{IDENTITY_MATRIX_3, multiply, transform_1d};
+use rawler::imgop::xyz::Illuminant;
 use rawler::rawsource::RawSource;
 use rawler::tags::{DngTag, ExifTag};
 use serde::Serialize;
@@ -134,6 +137,115 @@ pub fn develop_raw(source: &RawSource) -> Result<(DynamicImage, u32), String> {
     .map_err(|_| "DNG 显影时发生内部错误（可能是不支持的传感器布局）".to_string())?
     .map_err(|e| format!("DNG 显影失败: {}", e))?;
     Ok((developed, orientation))
+}
+
+/// 默认 Calibrate 查找颜色矩阵的光源优先级（与 rawler `RawDevelop` 完全一致）。
+const CALIBRATE_ILLUMINANTS: [Illuminant; 9] = [
+    Illuminant::D65,
+    Illuminant::A,
+    Illuminant::B,
+    Illuminant::C,
+    Illuminant::D50,
+    Illuminant::D55,
+    Illuminant::D75,
+    Illuminant::Daylight,
+    Illuminant::Flash,
+];
+
+/// 线性 Rec.2020（D65）RGB → CIE XYZ（D65）。
+#[allow(clippy::excessive_precision)]
+pub(crate) const REC2020_TO_XYZ: [[f32; 3]; 3] = [
+    [0.6369580, 0.1446169, 0.1688804],
+    [0.2627002, 0.6779980, 0.0593017],
+    [0.0000000, 0.0280726, 1.0609850],
+];
+
+/// `SRGB_TO_XYZ_D65` 的逆矩阵：CIE XYZ（D65）→ 线性 sRGB。
+#[allow(clippy::excessive_precision)]
+const XYZ_TO_SRGB: [[f32; 3]; 3] = [
+    [3.2404542, -1.5371385, -0.4985314],
+    [-0.9692660, 1.8760108, 0.0415560],
+    [0.0556434, -0.2040259, 1.0572252],
+];
+
+/// 与 RawDevelop::Calibrate 相同：非 D65 光源先做 Bradford 白点适配到 D65。
+fn d65_xyz_to_cam(illu: Illuminant, matrix: &[f32]) -> Option<[[f32; 3]; 3]> {
+    let m = transform_1d::<3, 3>(matrix)?;
+    if illu == Illuminant::D65 {
+        Some(m)
+    } else {
+        Some(adapt_bradford(&illu, &Illuminant::D65, &m))
+    }
+}
+
+/// 使 RawDevelop 内的 normalize(M' * SRGB_TO_XYZ) 等价于 normalize(M * REC2020_TO_XYZ)：
+/// M' = M * REC2020_TO_XYZ * XYZ_TO_SRGB。
+#[cfg(test)]
+pub(crate) fn rewrite_xyz_to_cam_for_rec2020(m: [[f32; 3]; 3]) -> [[f32; 3]; 3] {
+    multiply(&m, &multiply(&REC2020_TO_XYZ, &XYZ_TO_SRGB))
+}
+
+fn d65_xyz_to_cam_vec(illu: Illuminant, matrix: &[f32]) -> Option<Vec<f32>> {
+    if illu == Illuminant::D65 {
+        return matches!(matrix.len(), 9 | 12).then(|| matrix.to_vec());
+    }
+    d65_xyz_to_cam(illu, matrix).map(|m| m.into_iter().flatten().collect())
+}
+
+fn rewrite_xyz_to_cam_row_for_rec2020(row: [f32; 3]) -> [f32; 3] {
+    multiply(&[row], &multiply(&REC2020_TO_XYZ, &XYZ_TO_SRGB))[0]
+}
+
+fn rewrite_xyz_to_cam_rows_for_rec2020(matrix: &[f32]) -> Option<Vec<f32>> {
+    if !matches!(matrix.len(), 9 | 12) {
+        return None;
+    }
+    Some(
+        matrix
+            .chunks_exact(3)
+            .flat_map(|row| rewrite_xyz_to_cam_row_for_rec2020([row[0], row[1], row[2]]))
+            .collect(),
+    )
+}
+
+/// 与 `develop_raw` 相同的解码 + PPG 显影，但把 Calibrate 的 XYZ→cam 矩阵改写为
+/// Rec.2020 目标色域；只保留处理后的 D65 矩阵，余下步骤（含 gamma）仍交给
+/// `RawDevelop::default()`，不复制显影实现。返回未旋转图像与 EXIF 方向码。
+pub(crate) fn develop_raw_rec2020(source: &RawSource) -> Result<(DynamicImage, u32), String> {
+    let mut raw = rawler::decode(source, &RawDecodeParams::default())
+        .map_err(|e| format!("解码 DNG RAW 数据失败: {}", e))?;
+    let orientation = rawler_orientation_to_exif(raw.orientation);
+
+    let developed = catch_unwind(AssertUnwindSafe(|| {
+        let m_d65 = match raw.color_matrix_find_first(CALIBRATE_ILLUMINANTS) {
+            Some((illu, matrix)) => d65_xyz_to_cam_vec(illu, &matrix).ok_or_else(|| {
+                rawler::RawlerError::DecoderFailed("DNG 颜色矩阵尺寸无效".to_string())
+            })?,
+            None => IDENTITY_MATRIX_3.into_iter().flatten().collect(),
+        };
+        let m_prime = rewrite_xyz_to_cam_rows_for_rec2020(&m_d65).ok_or_else(|| {
+            rawler::RawlerError::DecoderFailed("DNG 颜色矩阵尺寸无效".to_string())
+        })?;
+        raw.color_matrix.clear();
+        raw.color_matrix.insert(Illuminant::D65, m_prime);
+
+        RawDevelop::default()
+            .develop_intermediate(&raw)
+            .and_then(|intermediate| {
+                intermediate.to_dynamic_image().ok_or_else(|| {
+                    rawler::RawlerError::DecoderFailed("无法构建显影图像缓冲区".to_string())
+                })
+            })
+    }))
+    .map_err(|_| "DNG Rec.2020 显影时发生内部错误（可能是不支持的传感器布局）".to_string())?
+    .map_err(|e| format!("DNG Rec.2020 显影失败: {}", e))?;
+    Ok((developed, orientation))
+}
+
+/// 供 HQ 路径使用的只读矩阵辅助（测试与校验共用）。
+#[cfg(test)]
+pub(crate) fn normalized_cam_to_target(m_xyz_to_cam: [[f32; 3]; 3], target: [[f32; 3]; 3]) -> [[f32; 3]; 3] {
+    rawler::imgop::matrix::normalize(multiply(&m_xyz_to_cam, &target))
 }
 
 /// 读取嵌入在 IFD 里的独立 JPEG（JPEGInterchangeFormat 0x0201 / 0x0202）。
@@ -624,6 +736,76 @@ mod tests {
         }
         let truncated = TempDng::new("truncated", &build_synthetic_dng(24, 16, 1, None)[..64]);
         assert!(decode_for_convert(truncated.0.to_str().unwrap()).is_err());
+    }
+
+    #[test]
+    fn rec2020_rewrite_is_equivalent_after_normalize() {
+        use rawler::imgop::xyz::SRGB_TO_XYZ_D65;
+        // 典型非平凡相机 XYZ→cam 矩阵（非对角、行和不为 1）
+        let m: [[f32; 3]; 3] = [
+            [0.6490, -0.1760, -0.0600],
+            [-0.0650, 0.6860, -0.0950],
+            [0.0210, 0.1930, 0.4780],
+        ];
+        let m_prime = rewrite_xyz_to_cam_for_rec2020(m);
+        let via_raw_develop = normalized_cam_to_target(m_prime, SRGB_TO_XYZ_D65);
+        let direct_rec2020 = normalized_cam_to_target(m, REC2020_TO_XYZ);
+        for i in 0..3 {
+            for j in 0..3 {
+                assert!(
+                    (via_raw_develop[i][j] - direct_rec2020[i][j]).abs() < 1e-5,
+                    "[{i}][{j}]: {} vs {}",
+                    via_raw_develop[i][j],
+                    direct_rec2020[i][j]
+                );
+            }
+        }
+        // 确认目标色域确实不同于 sRGB（矩阵不是恒等变换）
+        let srgb_default = normalized_cam_to_target(m, SRGB_TO_XYZ_D65);
+        assert!((via_raw_develop[0][0] - srgb_default[0][0]).abs() > 1e-3);
+
+        // 非 D65 光源先走 Bradford，再改写，同样满足等价关系
+        let raw_matrix: Vec<f32> = m.iter().flat_map(|r| r.to_vec()).collect();
+        let d65 = d65_xyz_to_cam(Illuminant::A, &raw_matrix).unwrap();
+        let d65_prime = rewrite_xyz_to_cam_for_rec2020(d65);
+        let via_adapter = normalized_cam_to_target(d65_prime, SRGB_TO_XYZ_D65);
+        let direct_a = normalized_cam_to_target(d65, REC2020_TO_XYZ);
+        for i in 0..3 {
+            for j in 0..3 {
+                assert!((via_adapter[i][j] - direct_a[i][j]).abs() < 1e-5);
+            }
+        }
+    }
+
+    #[test]
+    fn rec2020_rewrite_keeps_four_component_matrix_rows() {
+        let rows = [
+            0.65, -0.17, -0.06, -0.06, 0.68, -0.09, 0.02, 0.19, 0.47, 0.03, 0.05, 0.12,
+        ];
+        let rewritten = rewrite_xyz_to_cam_rows_for_rec2020(&rows).unwrap();
+        assert_eq!(rewritten.len(), rows.len());
+        for (row, expected) in rows.chunks_exact(3).zip(rewritten.chunks_exact(3)) {
+            let direct = rewrite_xyz_to_cam_row_for_rec2020([row[0], row[1], row[2]]);
+            for i in 0..3 {
+                assert!((expected[i] - direct[i]).abs() < 1e-6);
+            }
+        }
+        assert!(rewrite_xyz_to_cam_rows_for_rec2020(&rows[..9]).is_some());
+        assert!(rewrite_xyz_to_cam_rows_for_rec2020(&rows[..6]).is_none());
+    }
+
+    #[test]
+    fn develop_raw_rec2020_on_synthetic_dng_succeeds() {
+        let bytes = build_synthetic_dng(24, 16, 6, None);
+        let file = TempDng::new("rec2020", &bytes);
+        let source = RawSource::new(&file.0).unwrap();
+        let (img, orientation) = develop_raw_rec2020(&source).unwrap();
+        assert_eq!(orientation, 6);
+        assert_eq!((img.width(), img.height()), (24, 16));
+        assert!(matches!(
+            img,
+            DynamicImage::ImageRgb16(_) | DynamicImage::ImageRgba16(_)
+        ));
     }
 
     /// 本地样本测试：CI 无 frame_02.dng，默认忽略；本地用 `cargo test -- --ignored` 运行。

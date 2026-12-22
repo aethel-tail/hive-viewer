@@ -1,19 +1,20 @@
 <script setup lang="ts">
-import { ref, watch, onMounted, onUnmounted } from "vue";
+import { ref, watch, onMounted, onUnmounted, defineAsyncComponent } from "vue";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { useViewerStore } from "@/stores/viewer";
 import { t, locale } from "@/i18n";
 import { useGeneralSettingsEffects } from "@/composables/useGeneralSettingsEffects";
-import { checkForUpdates, listenSelfUpdateProgress } from "@/update";
 import ImageViewer from "@/components/ImageViewer.vue";
 import TopToolbar from "@/components/TopToolbar.vue";
-import BottomFloatingBar from "@/components/BottomFloatingBar.vue";
-import ExifPanel from "@/components/ExifPanel.vue";
-import SettingsPanel from "@/components/SettingsPanel.vue";
-import ConvertDialog from "@/components/ConvertDialog.vue";
-import Message from "@/components/Message.vue";
+
+// 非首屏弹层与条件组件按需加载，避免进入首屏模块图。
+const BottomFloatingBar = defineAsyncComponent(() => import("@/components/BottomFloatingBar.vue"));
+const ExifPanel = defineAsyncComponent(() => import("@/components/ExifPanel.vue"));
+const Message = defineAsyncComponent(() => import("@/components/Message.vue"));
+const SettingsPanel = defineAsyncComponent(() => import("@/components/SettingsPanel.vue"));
+const ConvertDialog = defineAsyncComponent(() => import("@/components/ConvertDialog.vue"));
 
 const store = useViewerStore();
 useGeneralSettingsEffects();
@@ -21,10 +22,17 @@ const imageViewerRef = ref<InstanceType<typeof ImageViewer> | null>(null);
 const displayZoom = ref(100);
 const isFullscreen = ref(false);
 
-// 总在最前：设置变化立即生效，启动时应用持久化值
+// 总在最前：设置变化立即生效。新窗口默认不置顶，跳过首次 false，避免首帧前多发一次无效 IPC。
+let initialAlwaysOnTop = true;
 watch(
   () => store.generalSettings.alwaysOnTop,
   async (v) => {
+    if (initialAlwaysOnTop) {
+      initialAlwaysOnTop = false;
+      if (!v) {
+        return;
+      }
+    }
     try {
       const win = getCurrentWebviewWindow();
       await win.setAlwaysOnTop(v);
@@ -38,7 +46,25 @@ watch(
 const exifData = ref<Record<string, string>>({});
 const exifError = ref("");
 const settingsVisible = ref(false);
+// 首次打开才挂载设置面板；之后保持挂载以保留关闭 Transition 与内部状态。
+const settingsLoaded = ref(false);
+// Exif 面板首次可见才挂载；immediate 覆盖启动时持久化打开的场景，之后保持挂载。
+const exifLoaded = ref(false);
+watch(
+  () => store.exifPanelVisible,
+  (visible) => {
+    if (visible) {
+      exifLoaded.value = true;
+    }
+  },
+  { immediate: true },
+);
 const convertVisible = ref(false);
+
+function openSettings() {
+  settingsLoaded.value = true;
+  settingsVisible.value = true;
+}
 
 // 自动获取更新（默认关闭）：设置加载完成或用户在设置里打开时，本会话只跑一次。
 // 后台静默执行，失败无感；有新版本才弹可点击的轻提示。
@@ -50,8 +76,10 @@ watch(
       return;
     }
     updateChecked = true;
-    // 延后一点，让首屏加载先跑完（启动扫描目录时不要争网络/主线程）
-    setTimeout(() => void checkForUpdates(), 2500);
+    // 更新模块不进入首屏依赖图；自动检查失败保持静默。
+    setTimeout(() => {
+      void import("@/update").then(({ checkForUpdates }) => checkForUpdates()).catch(() => {});
+    }, 2500);
   },
   { immediate: true },
 );
@@ -336,7 +364,12 @@ onMounted(async () => {
       store.openImageByPath(event.payload);
     }
   });
-  unlistenSelfUpdate = await listenSelfUpdateProgress();
+  try {
+    const { listenSelfUpdateProgress } = await import("@/update");
+    unlistenSelfUpdate = await listenSelfUpdateProgress();
+  } catch (e) {
+    console.error("Register self-update listener failed:", e);
+  }
 
   try {
     unlistenDragDrop = await getCurrentWebviewWindow().onDragDropEvent((event) => {
@@ -425,9 +458,13 @@ onUnmounted(() => {
       :action="store.toast.action"
       :duration="store.toast.duration"
     />
-    <ExifPanel :data="exifData" :visible="store.exifPanelVisible" />
+    <ExifPanel v-if="exifLoaded" :data="exifData" :visible="store.exifPanelVisible" />
 
-    <SettingsPanel :visible="settingsVisible" @close="settingsVisible = false" />
+    <SettingsPanel
+      v-if="settingsLoaded"
+      :visible="settingsVisible"
+      @close="settingsVisible = false"
+    />
 
     <ConvertDialog v-if="convertVisible && store.currentFile" @close="convertVisible = false" />
 
@@ -435,7 +472,7 @@ onUnmounted(() => {
       :isFullscreen="isFullscreen"
       @toggleFullscreen="toggleFullscreen"
       @viewExif="onViewExif"
-      @openSettings="settingsVisible = true"
+      @openSettings="openSettings"
       @openConvert="convertVisible = true"
     />
 
