@@ -49,7 +49,7 @@ Hive Viewer（蜂巢看图）是一个面向 Windows 的极简桌面图片浏览
 - 四种语言：简体中文 / 繁體中文 / English / 日本語
 - 快捷键全部可自定义，点击即录制，自动检测冲突
 - 工具栏可锁定、窗口可置顶、支持全屏；窗口形态会记忆（全屏 / 最大化 / 普通窗口化），下次启动自动恢复，普通窗口化居中打开
-- 内置版本号；可选「自动获取更新」：启动时后台静默检查 GitHub Release，有新版本弹一条轻提示，点一下即打开下载页
+- 内置版本号与签名自更新：GitHub 直连失败时并发尝试镜像，设置页可查看下载进度，全部失败才提供手动下载入口
 - Windows 11 右键菜单：打开图片 / 格式转换，可在设置里随时开关
 
 ## 安装
@@ -126,10 +126,11 @@ hive-viewer/
 │  ├─ composables/           # 工具栏显隐、通用设置副作用
 │  ├─ i18n/                  # 四语言词条（键完整性由 TS 编译期保证）
 │  ├─ stores/viewer.ts       # Pinia 状态：文件列表、分组、缩放、幻灯片、设置
-│  ├─ update.ts              # 版本比对与启动时的静默更新检查
+│  ├─ update.ts              # 更新状态、Toast 动作与后台进度订阅
 │  └─ styles/                # 主题变量与全局样式
 ├─ src-tauri/                # Rust 后端与打包配置
-│  ├─ src/lib.rs             # 全部 Tauri 命令（打开/扫描、EXIF、转换、删除、右键菜单注册）
+│  ├─ src/lib.rs             # 主程序与文件、EXIF、转换等 Tauri 命令
+│  ├─ src/self_update.rs     # 签名更新、镜像回退与下载进度事件
 │  ├─ vendor/dav1d-shim/     # 纯 Rust dav1d 垫片（re_rav1d），供 image 的 avif-native 使用
 │  ├─ windows/               # NSIS 模板、AppxManifest、稀疏包注册脚本
 │  └─ tauri.conf.json        # 窗口、资源、文件关联、NSIS 配置
@@ -148,6 +149,8 @@ hive-viewer/
 | `pnpm tauri build`             | 构建生产安装包                              |
 | `cargo check` / `cargo clippy` | 在 `src-tauri/` 下检查 Rust 代码            |
 
+发布构建需在 `TAURI_SIGNING_PRIVATE_KEY` 环境变量中提供更新私钥（路径或内容）；CI 读取同名 GitHub Secret。`New-UpdateManifest.ps1` 会从安装包及 `.sig` 生成 `latest.json`，私钥不得提交到仓库。
+
 代码风格由 oxlint + stylelint + oxfmt 保证，通过 husky + lint-staged 在提交时自动执行；也可以手动全量跑一遍：
 
 ```bash
@@ -160,7 +163,8 @@ pnpm exec oxfmt .
 
 - 仅支持 Windows；右键菜单扩展依赖 Windows 11 的稀疏包（sparse package）机制
 - 右键菜单需要在安装版中注册（开发环境不可用），且注册需要管理员权限
-- 仓库暂无端到端测试（29 个 Rust 单元测试 + 1 个默认忽略的本地 `frame_02.dng` 样本测试，可用 `cargo test -- --ignored` 运行）
+- 仓库暂无端到端测试（32 个 Rust 单元测试 + 1 个默认忽略的本地 `frame_02.dng` 样本测试，可用 `cargo test -- --ignored` 运行）
+- 自更新安装无需操作安装向导，但右键菜单注册需要管理员权限，因此系统仍可能显示 UAC 与安装进度窗口
 - DNG 仅支持浏览与作为转换输入（输出仍为 AVIF / WebP / JPEG / PNG / BMP），不开放 NEF / CR2 / ARW 等其它 RAW 扩展名
 
 ## 许可证

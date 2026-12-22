@@ -106,7 +106,7 @@ export const zhCN = {
   "settings.general.resamplingLanczos": "Lanczos",
   "settings.general.autoCheckUpdates": "自动获取更新",
   "settings.general.autoCheckUpdatesHint":
-    "启动时在后台静默检查 GitHub Release，发现新版本会轻提示，点击提示即可打开下载页。",
+    "启动时在后台静默检查签名更新，发现新版本会轻提示，点击提示即可后台下载并安装。",
   "settings.general.version": "版本",
 
   "settings.shortcuts.prev": "上一张图片",
@@ -209,5 +209,18 @@ export const zhCN = {
   "message.loopEnd": "已是最后一张，是否回到开头？",
   "message.loopStart": "已是第一张，是否跳到最后一张？",
   "drop.hint": "松开以打开图片",
-  "update.available": "发现新版本 {version}，点击查看",
+  "update.available": "发现新版本 {version}，点击下载更新",
+  "update.check": "检查更新",
+  "update.checking": "正在检查更新…",
+  "update.downloadInstall": "下载并更新",
+  "update.downloading": "正在下载更新…",
+  "update.installing": "正在安装更新…",
+  "update.retry": "重试",
+  "update.manualDownload": "手动下载",
+  "update.latest": "当前已是最新版本",
+  "update.failed": "更新失败：{msg}",
+  "update.error": "更新失败",
+  "update.progressLabel": "更新下载进度",
+  "update.progress": "已下载 {percent}%（{downloaded} / {total}）",
+  "update.progressUnknown": "已下载 {downloaded}",
 };

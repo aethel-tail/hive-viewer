@@ -107,7 +107,7 @@ export const ja: Record<keyof typeof zhCN, string> = {
   "settings.general.resamplingLanczos": "Lanczos",
   "settings.general.autoCheckUpdates": "更新を自動取得",
   "settings.general.autoCheckUpdatesHint":
-    "起動時にバックグラウンドで GitHub Release を静かに確認します。新しいバージョンがあると通知が出て、クリックでダウンロードページを開きます。",
+    "起動時に署名付き更新をバックグラウンドで静かに確認します。新しいバージョンがあると通知が出て、クリックでバックグラウンドでダウンロードしてインストールします。",
   "settings.general.version": "バージョン",
 
   "settings.shortcuts.prev": "前の画像",
@@ -213,5 +213,18 @@ export const ja: Record<keyof typeof zhCN, string> = {
   "message.loopEnd": "最後の画像です。先頭に戻って再生しますか？",
   "message.loopStart": "最初の画像です。最後の画像に移動しますか？",
   "drop.hint": "ドロップして画像を開く",
-  "update.available": "新しいバージョン {version} があります。クリックで表示",
+  "update.available": "新しいバージョン {version} があります。クリックでダウンロードして更新",
+  "update.check": "更新を確認",
+  "update.checking": "更新を確認しています…",
+  "update.downloadInstall": "ダウンロードして更新",
+  "update.downloading": "更新をダウンロードしています…",
+  "update.installing": "更新をインストールしています…",
+  "update.retry": "再試行",
+  "update.manualDownload": "手動でダウンロード",
+  "update.latest": "最新バージョンです",
+  "update.failed": "更新に失敗しました：{msg}",
+  "update.error": "更新に失敗しました",
+  "update.progressLabel": "更新のダウンロード進捗",
+  "update.progress": "{percent}% ダウンロード済み（{downloaded} / {total}）",
+  "update.progressUnknown": "{downloaded} ダウンロード済み",
 };

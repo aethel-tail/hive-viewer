@@ -1,6 +1,6 @@
 [package]
 name = "hive-viewer"
-version = "1.4.0"
+version = "1.5.0"
 description = "Minimal image browser"
 edition = "2021"
 license = "MIT"
@@ -19,6 +19,11 @@ tauri = { version = "2", features = ["protocol-asset"] }
 tauri-plugin-dialog = "2"
 tauri-plugin-single-instance = "2"
 tauri-plugin-store = "2"
+# NSIS 只下发 exe，无需默认的 zip/tar 解包支持；~ 固定 reqwest 兼容的插件次版本。
+tauri-plugin-updater = { version = "~2.12", default-features = false, features = ["rustls-tls", "system-proxy"] }
+futures-util = "0.3"
+url = "2"
+tokio = { version = "1", features = ["time"] }
 base64 = "0.22"
 serde = { version = "1", features = ["derive"] }
 image = { version = "0.25", features = ["avif", "avif-native"] }

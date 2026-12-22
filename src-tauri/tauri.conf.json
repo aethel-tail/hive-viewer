@@ -1,7 +1,7 @@
 {
   "$schema": "https://raw.githubusercontent.com/nicehash/tauri/dev/crates/tauri-config-schema/schema.json",
   "productName": "Hive Viewer",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "identifier": "dev.hive.viewer",
   "build": {
     "frontendDist": "../dist",
@@ -29,6 +29,7 @@
   },
   "bundle": {
     "active": true,
+    "createUpdaterArtifacts": true,
     "targets": ["nsis"],
     "licenseFile": "../LICENSE",
     "resources": {
@@ -99,6 +100,18 @@
         "uninstallerIcon": "icons/icon.ico",
         "installerHooks": "./windows/hooks.nsi",
         "template": "./windows/installer.nsi"
+      }
+    }
+  },
+  "plugins": {
+    "updater": {
+      "endpoints": [
+        "https://github.com/aethel-tail/hive-viewer/releases/latest/download/latest.json"
+      ],
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDQzNkI1QUIwMTVCRDdBQUQKUldTdGVyMFZzRnByUThKMDUzMENidzF4ZDNNdmtEaXpWNDd6dEUxTnBNS3A3WmxqL1RjREl3WVcK",
+      "requireSignedVersion": true,
+      "windows": {
+        "installMode": "passive"
       }
     }
   }

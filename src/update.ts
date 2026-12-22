@@ -1,68 +1,133 @@
-import { getVersion } from "@tauri-apps/api/app";
+import { reactive } from "vue";
 import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { useViewerStore } from "@/stores/viewer";
 import { t } from "@/i18n";
 
-// GitHub 最新 Release（api 用于比对版本，页面固定由后端 open_release_page 打开）
-const RELEASE_API = "https://api.github.com/repos/aethel-tail/hive-viewer/releases/latest";
+export type UpdatePhase =
+  | "idle"
+  | "checking"
+  | "available"
+  | "downloading"
+  | "installing"
+  | "error";
 
-// 版本号解析：去掉 v 前缀，核心段按数字比对（1.10 > 1.9），预发布后缀单独保留
-function parseVersion(v: string): { nums: number[]; pre: string } {
-  const [core, ...rest] = v.trim().replace(/^v/i, "").split("-");
-  return { nums: core.split(".").map((n) => parseInt(n, 10) || 0), pre: rest.join("-") };
+// 模块级响应式状态：App 与 SettingsPanel 共享，关闭/重开设置面板不会丢失下载进度
+export const selfUpdate = reactive({
+  phase: "idle" as UpdatePhase,
+  version: "",
+  downloaded: 0,
+  total: 0,
+  error: "",
+});
+
+interface SelfUpdateProgress {
+  phase: UpdatePhase;
+  version: string | null;
+  downloaded: number;
+  total: number;
+  error: string | null;
 }
 
-// 返回值：a > b → 1，a < b → -1，相等 → 0；预发布（1.1.0-beta）小于同号正式版。
-export function compareVersions(a: string, b: string): number {
-  const va = parseVersion(a);
-  const vb = parseVersion(b);
-  const len = Math.max(va.nums.length, vb.nums.length);
-  for (let i = 0; i < len; i++) {
-    const d = (va.nums[i] ?? 0) - (vb.nums[i] ?? 0);
-    if (d !== 0) {
-      return d > 0 ? 1 : -1;
-    }
-  }
-  if (va.pre === vb.pre) {
-    return 0;
-  }
-  if (!va.pre) {
-    return 1;
-  }
-  if (!vb.pre) {
-    return -1;
-  }
-  return va.pre > vb.pre ? 1 : -1;
+let startInFlight = false;
+
+export function openReleasePage(): void {
+  invoke("open_release_page").catch((e) => console.error("Open release page failed:", e));
 }
 
-// 后台静默检查更新（设置里「自动获取更新」开启时，每次启动调用一次）。
-// 全程不阻塞界面：网络/限流/解析失败都只记日志，绝不弹错；只有确实有更新时才轻提示。
-export async function checkForUpdates(): Promise<void> {
+function showManualFallbackToast(message: string): void {
   const store = useViewerStore();
+  store.showToast(message, { duration: 8000, action: openReleasePage });
+}
+
+// App 挂载时注册唯一进度订阅；Rust 后台任务持续推送，不依赖 Settings 是否打开
+export function listenSelfUpdateProgress(): Promise<UnlistenFn> {
+  return listen<SelfUpdateProgress>("self-update-progress", (event) => {
+    const p = event.payload;
+    selfUpdate.phase = p.phase;
+    if (p.version) {
+      selfUpdate.version = p.version.replace(/^v/i, "");
+    } else if (p.phase === "idle" || p.phase === "checking") {
+      selfUpdate.version = "";
+    }
+    selfUpdate.downloaded = p.downloaded;
+    selfUpdate.total = p.total;
+    selfUpdate.error = p.error ?? "";
+    if (p.phase === "error" && p.error) {
+      showManualFallbackToast(t("update.failed", { msg: p.error }));
+    }
+  });
+}
+
+// 检查更新：默认 silent=true（启动自动检查，失败完全静默）；手动检查时 toast 提示已是最新/失败原因
+export async function checkForUpdates(opts?: { silent?: boolean }): Promise<void> {
+  const silent = opts?.silent ?? true;
+  if (selfUpdate.phase === "checking" || isUpdateBusy()) {
+    return;
+  }
+  const store = useViewerStore();
+  selfUpdate.phase = "checking";
+  selfUpdate.error = "";
   try {
-    const [current, res] = await Promise.all([
-      getVersion(),
-      fetch(RELEASE_API, {
-        headers: { Accept: "application/vnd.github+json" },
-        signal: AbortSignal.timeout(10000),
-      }),
-    ]);
-    if (!res.ok) {
-      return;
+    const version = await invoke<string | null>("check_self_update");
+    if (version) {
+      selfUpdate.phase = "available";
+      selfUpdate.version = version;
+      // 点击轻提示直接在后台下载并安装，不再跳转 Release 页面
+      store.showToast(t("update.available", { version }), {
+        duration: 8000,
+        action: () => void startSelfUpdate(),
+      });
+    } else {
+      selfUpdate.phase = "idle";
+      selfUpdate.version = "";
+      if (!silent) {
+        store.showToast(t("update.latest"));
+      }
     }
-    const data = (await res.json()) as { tag_name?: unknown };
-    const tag = typeof data.tag_name === "string" ? data.tag_name : "";
-    if (!tag || compareVersions(tag, current) <= 0) {
-      return;
-    }
-    // 轻提示：停留 8 秒、可点击，点了用默认浏览器打开最新 Release 页面
-    store.showToast(t("update.available", { version: tag.replace(/^v/i, "") }), {
-      duration: 8000,
-      action: () => {
-        invoke("open_release_page").catch((e) => console.error("Open release page failed:", e));
-      },
-    });
   } catch (e) {
-    console.debug("Update check skipped:", e);
+    const msg = String(e);
+    if (silent) {
+      selfUpdate.phase = "idle";
+      console.debug("Update check skipped:", e);
+    } else {
+      selfUpdate.phase = "error";
+      selfUpdate.version = "";
+      selfUpdate.error = msg;
+      showManualFallbackToast(t("update.failed", { msg }));
+    }
+  }
+}
+
+export function isUpdateBusy(): boolean {
+  return startInFlight || selfUpdate.phase === "downloading" || selfUpdate.phase === "installing";
+}
+
+// 后台下载并安装（Rust 侧用 tauri-plugin-updater 验签，直连失败自动切镜像）；
+// 安装会退出并重启应用，若正在批量转换先复用现有确认框，避免静默打断转换。
+export async function startSelfUpdate(): Promise<void> {
+  if (isUpdateBusy()) {
+    return;
+  }
+  startInFlight = true;
+  try {
+    const store = useViewerStore();
+    if (
+      store.convertBusy &&
+      !(await store.confirmConvertClose("convert.closeWhileBusyStandalone"))
+    ) {
+      return;
+    }
+    selfUpdate.error = "";
+    selfUpdate.downloaded = 0;
+    selfUpdate.total = 0;
+    selfUpdate.phase = "checking";
+    await invoke("start_self_update");
+  } catch (e) {
+    selfUpdate.phase = "error";
+    selfUpdate.error = String(e);
+    showManualFallbackToast(t("update.failed", { msg: String(e) }));
+  } finally {
+    startInFlight = false;
   }
 }

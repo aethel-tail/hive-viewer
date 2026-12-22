@@ -12,6 +12,7 @@ use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 use tauri_plugin_store::StoreExt;
 
 mod dng;
+mod self_update;
 
 const IMAGE_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "gif", "webp", "bmp", "avif", "dng"];
 
@@ -1575,7 +1576,7 @@ async fn ask_confirm(
     .unwrap_or(false)
 }
 
-/// 用系统默认浏览器打开「最新 Release」页面（更新提示点击时调用）。
+/// 用系统默认浏览器打开「最新 Release」页面（自动更新失败后的手动下载兜底）。
 /// URL 固定写死、不接受前端参数，因此没有命令注入面。
 #[tauri::command]
 fn open_release_page() -> Result<(), String> {
@@ -1690,6 +1691,8 @@ pub fn run() {
     builder
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_store::Builder::new().build())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .manage(self_update::SelfUpdateState::default())
         .setup(|app| {
             // CLI 参数分派：--convert / --convert-list 只开独立转换窗口（不创建主窗口）；
             // 图片路径交给主窗口。路径经 INITIAL_FILE / PENDING_CONVERT 传递，
@@ -1724,6 +1727,8 @@ pub fn run() {
             ask_confirm,
             set_shell_context_menu,
             open_release_page,
+            self_update::check_self_update,
+            self_update::start_self_update,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

@@ -107,7 +107,7 @@ export const en: Record<keyof typeof zhCN, string> = {
   "settings.general.resamplingLanczos": "Lanczos",
   "settings.general.autoCheckUpdates": "Check for updates automatically",
   "settings.general.autoCheckUpdatesHint":
-    "Checks GitHub Releases silently in the background at startup. When a new version exists a small notice appears — click it to open the download page.",
+    "Checks for signed updates silently at startup. When a new version exists a small notice appears — click it to download and install in the background.",
   "settings.general.version": "Version",
 
   "settings.shortcuts.prev": "Previous image",
@@ -214,5 +214,18 @@ export const en: Record<keyof typeof zhCN, string> = {
   "message.loopEnd": "Last image reached. Loop back to the start?",
   "message.loopStart": "First image reached. Jump to the last one?",
   "drop.hint": "Drop to open image",
-  "update.available": "New version {version} available — click to view",
+  "update.available": "New version {version} available — click to download and update",
+  "update.check": "Check for Updates",
+  "update.checking": "Checking for updates…",
+  "update.downloadInstall": "Download & Update",
+  "update.downloading": "Downloading update…",
+  "update.installing": "Installing update…",
+  "update.retry": "Retry",
+  "update.manualDownload": "Manual Download",
+  "update.latest": "You're up to date",
+  "update.failed": "Update failed: {msg}",
+  "update.error": "Update failed",
+  "update.progressLabel": "Update download progress",
+  "update.progress": "{percent}% downloaded ({downloaded} / {total})",
+  "update.progressUnknown": "{downloaded} downloaded",
 };

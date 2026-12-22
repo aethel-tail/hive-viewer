@@ -6,7 +6,7 @@ import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { useViewerStore } from "@/stores/viewer";
 import { t, locale } from "@/i18n";
 import { useGeneralSettingsEffects } from "@/composables/useGeneralSettingsEffects";
-import { checkForUpdates } from "@/update";
+import { checkForUpdates, listenSelfUpdateProgress } from "@/update";
 import ImageViewer from "@/components/ImageViewer.vue";
 import TopToolbar from "@/components/TopToolbar.vue";
 import BottomFloatingBar from "@/components/BottomFloatingBar.vue";
@@ -145,6 +145,7 @@ function spawnRipple(e: PointerEvent) {
 let unlistenOpenFile: UnlistenFn | null = null;
 let unlistenDragDrop: UnlistenFn | null = null;
 let unlistenClose: UnlistenFn | null = null;
+let unlistenSelfUpdate: UnlistenFn | null = null;
 // 程序主动关窗时置位，避免 onCloseRequested 再次弹确认
 let closingApp = false;
 
@@ -333,6 +334,7 @@ onMounted(async () => {
       store.openImageByPath(event.payload);
     }
   });
+  unlistenSelfUpdate = await listenSelfUpdateProgress();
 
   try {
     unlistenDragDrop = await getCurrentWebviewWindow().onDragDropEvent((event) => {
@@ -387,6 +389,7 @@ onUnmounted(() => {
   unlistenOpenFile?.();
   unlistenDragDrop?.();
   unlistenClose?.();
+  unlistenSelfUpdate?.();
 });
 </script>
 

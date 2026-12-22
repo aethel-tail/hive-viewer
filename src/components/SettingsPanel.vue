@@ -3,6 +3,7 @@ import { reactive, ref, computed, watch, onMounted, onUnmounted } from "vue";
 import { getVersion } from "@tauri-apps/api/app";
 import { useViewerStore, DEFAULT_GENERAL_SETTINGS, DEFAULT_SHORTCUTS } from "@/stores/viewer";
 import { t, type Locale, type MessageKey } from "@/i18n";
+import { selfUpdate, checkForUpdates, startSelfUpdate, openReleasePage } from "@/update";
 import Checkbox from "@/components/Checkbox.vue";
 import Select from "@/components/Select.vue";
 
@@ -257,6 +258,78 @@ const LANGUAGES: { id: Locale; name: string }[] = [
   { id: "ja", name: "日本語" },
 ];
 
+// 自更新：状态在 @/update 模块级维护，关闭再打开面板仍能读取进行中的进度
+const updateBusy = computed(
+  () =>
+    selfUpdate.phase === "checking" ||
+    selfUpdate.phase === "downloading" ||
+    selfUpdate.phase === "installing",
+);
+const showUpdateProgress = computed(
+  () => selfUpdate.phase === "downloading" || selfUpdate.phase === "installing",
+);
+const updatePercent = computed(() =>
+  selfUpdate.total > 0
+    ? Math.min(100, Math.round((selfUpdate.downloaded / selfUpdate.total) * 100))
+    : 0,
+);
+const updateProgressText = computed(() => {
+  if (selfUpdate.phase === "installing") {
+    return t("update.installing");
+  }
+  if (selfUpdate.total > 0) {
+    return t("update.progress", {
+      percent: updatePercent.value,
+      downloaded: formatBytes(selfUpdate.downloaded),
+      total: formatBytes(selfUpdate.total),
+    });
+  }
+  return t("update.progressUnknown", { downloaded: formatBytes(selfUpdate.downloaded) });
+});
+const updateStatusText = computed(() => {
+  switch (selfUpdate.phase) {
+    case "checking":
+      return t("update.checking");
+    case "available":
+      return `${t("update.downloadInstall")} · v${selfUpdate.version}`;
+    case "downloading":
+      return t("update.downloading");
+    case "installing":
+      return t("update.installing");
+    case "error":
+      return t("update.error");
+    default:
+      return `${t("settings.general.version")} v${appVersion.value || "—"}`;
+  }
+});
+const updateActionLabel = computed(() => {
+  if (updateBusy.value) {
+    return updateStatusText.value;
+  }
+  if (selfUpdate.phase === "available") {
+    return t("update.downloadInstall");
+  }
+  return selfUpdate.phase === "error" ? t("update.retry") : t("update.check");
+});
+
+function formatBytes(bytes: number): string {
+  if (bytes >= 1024 * 1024) {
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  }
+  if (bytes >= 1024) {
+    return `${(bytes / 1024).toFixed(0)} KB`;
+  }
+  return `${bytes} B`;
+}
+
+function onUpdateAction() {
+  if (selfUpdate.phase === "available" || (selfUpdate.phase === "error" && selfUpdate.version)) {
+    void startSelfUpdate();
+  } else {
+    void checkForUpdates({ silent: false });
+  }
+}
+
 function resetDraft() {
   Object.assign(draft, DEFAULT_GENERAL_SETTINGS);
   Object.assign(store.shortcuts, DEFAULT_SHORTCUTS);
@@ -337,9 +410,51 @@ function confirm() {
               <Checkbox v-model="draft.autoCheckUpdates" />
             </div>
             <p class="setting-hint">{{ t("settings.general.autoCheckUpdatesHint") }}</p>
-            <div class="setting-row">
-              <span class="setting-label">{{ t("settings.general.version") }}</span>
-              <span class="setting-value">v{{ appVersion || "—" }}</span>
+            <div class="update-box">
+              <div class="setting-row">
+                <span class="setting-label">{{ updateStatusText }}</span>
+                <div class="update-actions">
+                  <button
+                    v-if="selfUpdate.phase === 'error'"
+                    class="footer-btn reset-btn update-btn"
+                    @click="openReleasePage"
+                  >
+                    {{ t("update.manualDownload") }}
+                  </button>
+                  <button
+                    class="footer-btn confirm-btn update-btn"
+                    :disabled="updateBusy"
+                    @click="onUpdateAction"
+                  >
+                    {{ updateActionLabel }}
+                  </button>
+                </div>
+              </div>
+              <div
+                v-if="showUpdateProgress"
+                class="update-progress"
+                role="progressbar"
+                :aria-label="t('update.progressLabel')"
+                :aria-valuemin="0"
+                :aria-valuemax="selfUpdate.total > 0 ? 100 : undefined"
+                :aria-valuenow="selfUpdate.total > 0 ? updatePercent : undefined"
+                :aria-valuetext="updateProgressText"
+              >
+                <div class="update-progress-track">
+                  <div
+                    class="update-progress-fill"
+                    :class="{ indeterminate: selfUpdate.total <= 0 }"
+                    :style="{
+                      transform:
+                        selfUpdate.total > 0 ? `scaleX(${updatePercent / 100})` : undefined,
+                    }"
+                  ></div>
+                </div>
+                <span class="update-progress-text">{{ updateProgressText }}</span>
+              </div>
+              <p v-if="selfUpdate.phase === 'error' && selfUpdate.error" class="update-error">
+                {{ t("update.failed", { msg: selfUpdate.error }) }}
+              </p>
             </div>
           </section>
 
@@ -633,16 +748,94 @@ function confirm() {
   color: var(--fg);
 }
 
-.setting-value {
-  font-size: 0.86rem;
-  font-variant-numeric: tabular-nums;
-  color: var(--fg-muted);
-}
-
 .setting-hint {
   margin-top: 8px;
   font-size: 0.76rem;
   color: var(--fg-muted);
+}
+
+.update-actions {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.update-btn {
+  padding: 5px 14px;
+  font-size: 0.78rem;
+  white-space: nowrap;
+}
+
+.update-btn:disabled {
+  cursor: default;
+  opacity: 0.55;
+}
+
+.update-btn:disabled::before {
+  opacity: 0;
+}
+
+.update-progress {
+  padding: 4px 4px 10px;
+}
+
+.update-progress-track {
+  height: 6px;
+  overflow: hidden;
+  background: var(--surface-strong);
+  border-radius: 999px;
+}
+
+.update-progress-fill {
+  width: 100%;
+  height: 100%;
+  background: var(--accent);
+  border-radius: inherit;
+  transform-origin: 0 50%;
+  transition: transform 120ms linear;
+}
+
+.update-progress-fill.indeterminate {
+  transform: scaleX(0.35);
+  animation: update-indeterminate 1.1s ease-in-out infinite;
+}
+
+@keyframes update-indeterminate {
+  0% {
+    opacity: 0.55;
+    transform: translateX(-60%) scaleX(0.35);
+  }
+
+  50% {
+    opacity: 1;
+    transform: translateX(35%) scaleX(0.45);
+  }
+
+  100% {
+    opacity: 0.55;
+    transform: translateX(100%) scaleX(0.35);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .update-progress-fill.indeterminate {
+    animation: none;
+  }
+}
+
+.update-progress-text {
+  display: block;
+  margin-top: 6px;
+  font-size: 0.76rem;
+  font-variant-numeric: tabular-nums;
+  color: var(--fg-muted);
+}
+
+.update-error {
+  margin: 0 4px 10px;
+  font-size: 0.76rem;
+  color: var(--danger);
+  word-break: break-all;
 }
 
 .sub-settings {

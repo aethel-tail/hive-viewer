@@ -38,12 +38,19 @@ jobs:
       # 构建右键菜单 DLL → 生成/复用自签名证书 → 打包并签名稀疏包 msix → pnpm tauri build
       - name: Build installer
         run: pwsh -NoProfile -File scripts/build-release.ps1
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+
+      - name: Generate update manifest
+        run: pwsh -NoProfile -File scripts/New-UpdateManifest.ps1 -Tag "${{ github.ref_name }}"
 
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
           name: Hive Viewer ${{ github.ref_name }}
-          files: src-tauri/target/release/bundle/nsis/HiveViewer_*-setup.exe
+          files: |
+            src-tauri/target/release/bundle/nsis/HiveViewer_*-setup.exe
+            src-tauri/target/release/bundle/nsis/latest.json
           generate_release_notes: true
           body: |
             Windows 桌面看图工具（Tauri 2 + Vue 3 + TypeScript）。

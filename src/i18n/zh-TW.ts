@@ -107,7 +107,7 @@ export const zhTW: Record<keyof typeof zhCN, string> = {
   "settings.general.resamplingLanczos": "Lanczos",
   "settings.general.autoCheckUpdates": "自動取得更新",
   "settings.general.autoCheckUpdatesHint":
-    "啟動時在背景下靜默檢查 GitHub Release，發現新版本會輕提示，點擊提示即可開啟下載頁。",
+    "啟動時在背景下靜默檢查簽章更新，發現新版本會輕提示，點擊提示即可在背景下載並安裝。",
   "settings.general.version": "版本",
 
   "settings.shortcuts.prev": "上一張圖片",
@@ -210,5 +210,18 @@ export const zhTW: Record<keyof typeof zhCN, string> = {
   "message.loopEnd": "已是最後一張，是否回到開頭？",
   "message.loopStart": "已是第一張，是否跳到最後一張？",
   "drop.hint": "放開以開啟圖片",
-  "update.available": "發現新版本 {version}，點擊查看",
+  "update.available": "發現新版本 {version}，點擊下載更新",
+  "update.check": "檢查更新",
+  "update.checking": "正在檢查更新…",
+  "update.downloadInstall": "下載並更新",
+  "update.downloading": "正在下載更新…",
+  "update.installing": "正在安裝更新…",
+  "update.retry": "重試",
+  "update.manualDownload": "手動下載",
+  "update.latest": "目前已是最新版本",
+  "update.failed": "更新失敗：{msg}",
+  "update.error": "更新失敗",
+  "update.progressLabel": "更新下載進度",
+  "update.progress": "已下載 {percent}%（{downloaded} / {total}）",
+  "update.progressUnknown": "已下載 {downloaded}",
 };
