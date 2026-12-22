@@ -7,3 +7,15 @@ docs
 /shell-ext/target/
 /src-tauri/windows/HiveViewer.Identity.msix
 /src-tauri/windows/hive-viewer.cer
+
+# Environment and signing secrets
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*.pfx
+*.p12
+
+# Local agent tasks
+/.pi/tasks/

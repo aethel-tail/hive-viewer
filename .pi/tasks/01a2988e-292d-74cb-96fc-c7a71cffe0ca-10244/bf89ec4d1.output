@@ -1,18 +1,0 @@
-
-> hive-viewer@1.4.0 tauri D:\Dev\hive-viewer
-> tauri "dev" "--" "D:\\Dev\\hive-viewer\\frame_02.dng"
-
-     Running BeforeDevCommand (`pnpm dev`)
-
-> hive-viewer@1.4.0 dev D:\Dev\hive-viewer
-> vite
-
-
-  [32m[1mVITE[22m v8.2.2[39m  [2mready in [0m[1m163[22m[2m[0m ms[22m
-
-  [32m➜[39m  [1mLocal[22m:   [36mhttp://127.0.0.1:[1m5174[22m/[39m
-     Running DevCommand (`cargo  run D:\\Dev\\hive-viewer\\frame_02.dng --no-default-features --color always --`)
-        Info Watching D:\Dev\hive-viewer\src-tauri for changes...
-   Compiling hive-viewer v1.4.0 (D:\Dev\hive-viewer\src-tauri)
-    Building [=======================> ] 556/557: hive-vi…    Finished `dev` profile [unoptimized + debuginfo] target(s) in 2.67s
-     Running `target\debug\hive-viewer.exe D:\\Dev\\hive-viewer\\frame_02.dng --no-default-features --color always --`
