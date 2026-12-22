@@ -125,7 +125,7 @@ mod tests {
         avif_container_orientation, avif_exif_orientation, convert_request, decode_image,
         has_image_extension, image_dims, is_convert_invocation, is_owned_convert_list,
         merge_convert_patch, natural_cmp, process_image, read_convert_list, read_orientation,
-        sanitize_theme, ConvertOptions,
+        sanitize_language, sanitize_theme, theme_background, ConvertOptions,
     };
     use image::{DynamicImage, ImageFormat};
     use std::cmp::Ordering;
@@ -565,6 +565,22 @@ mod tests {
         ] {
             assert_eq!(sanitize_theme(invalid), "system");
         }
+    }
+
+    #[test]
+    fn startup_background_and_language_follow_theme_and_locale() {
+        assert_eq!(theme_background("light"), tauri::window::Color(255, 251, 240, 255));
+        assert_eq!(theme_background("warm"), tauri::window::Color(255, 246, 226, 255));
+        assert_eq!(theme_background("night"), tauri::window::Color(30, 36, 48, 255));
+        assert_eq!(theme_background("forest"), tauri::window::Color(242, 248, 240, 255));
+        assert_eq!(theme_background("ocean"), tauri::window::Color(239, 247, 251, 255));
+        assert_eq!(theme_background("sakura"), tauri::window::Color(253, 243, 246, 255));
+        assert_eq!(theme_background("graphite"), tauri::window::Color(244, 244, 245, 255));
+        assert_eq!(theme_background("dark"), tauri::window::Color(20, 20, 22, 255));
+        assert_eq!(theme_background("system"), tauri::window::Color(20, 20, 22, 255));
+        assert_eq!(sanitize_language(Some("ja")), "ja");
+        assert_eq!(sanitize_language(Some("fr")), "zh-CN");
+        assert_eq!(sanitize_language(None), "zh-CN");
     }
 }
 
@@ -1404,8 +1420,10 @@ fn create_main_window(app: &AppHandle) -> tauri::Result<tauri::WebviewWindow> {
         .iter()
         .find(|w| w.label == "main")
         .expect("tauri.conf.json 缺少 main 窗口配置");
+    let startup = StartupGeneralSettings::read(app);
     let builder = WebviewWindowBuilder::from_config(app, config)?
-        .initialization_script(startup_theme_script(app));
+        .background_color(startup.background)
+        .initialization_script(startup.script());
     let builder = match last_main_window_state(app) {
         MainWindowState::Fullscreen => builder.fullscreen(true),
         MainWindowState::Maximized => builder.maximized(true),
@@ -1453,20 +1471,89 @@ fn sanitize_theme(theme: Option<&str>) -> &'static str {
     }
 }
 
-/// 建窗时同步读取 settings.json 的 generalSettings.theme，生成首帧初始化脚本。
-/// 必须在 build() 前注入：等前端挂载再设置会晚于首绘，出现「默认亮色 → 目标主题」
-/// 闪烁；建窗时读盘一次即可同时覆盖主窗口和独立转换窗口，不依赖 localStorage。
-fn startup_theme_script(app: &AppHandle) -> String {
-    let theme = app
-        .store("settings.json")
-        .ok()
-        .and_then(|store| store.get("generalSettings"))
-        .and_then(|g| g.get("theme").and_then(|t| t.as_str()).map(str::to_owned));
-    // 白名单只返回静态字面量，serde_json 序列化保证 JS 字符串安全转义。
-    let theme_json = serde_json::to_string(sanitize_theme(theme.as_deref()))
-        .unwrap_or_else(|_| "\"system\"".into());
-    // 此阶段 documentElement 可能尚未创建；只传值，由 index.html 头部同步应用。
-    format!("window.__HIVE_INITIAL_THEME__ = {};", theme_json)
+/// 建窗时同步读取 settings.json 的首屏 generalSettings（主题/语言/字体）快照。
+/// 必须在 build() 前注入：等前端挂载或 IPC 读取再设置会晚于首绘，出现主题/语言/字体闪烁；
+/// 建窗时读盘一次即可同时覆盖主窗口和独立转换窗口，不依赖 localStorage。
+/// 读取失败或字段缺失时回退默认值，后续前端 loadSettings 仍以磁盘为准。
+struct StartupGeneralSettings {
+    theme: &'static str,
+    language: &'static str,
+    font_family: String,
+    background: tauri::window::Color,
+}
+
+impl StartupGeneralSettings {
+    fn read(app: &AppHandle) -> Self {
+        let general = app
+            .store("settings.json")
+            .ok()
+            .and_then(|store| store.get("generalSettings"));
+        let theme = sanitize_theme(
+            general
+                .as_ref()
+                .and_then(|g| g.get("theme"))
+                .and_then(|t| t.as_str()),
+        );
+        let language = sanitize_language(
+            general
+                .as_ref()
+                .and_then(|g| g.get("language"))
+                .and_then(|l| l.as_str()),
+        );
+        let font_family = general
+            .as_ref()
+            .and_then(|g| g.get("fontFamily"))
+            .and_then(|f| f.as_str())
+            .unwrap_or("")
+            .to_owned();
+        Self {
+            theme,
+            language,
+            font_family,
+            background: theme_background(theme),
+        }
+    }
+
+    fn script(&self) -> String {
+        // theme 为白名单字面量；整体经 serde_json 序列化保证 JS 字符串安全转义。
+        let theme_json = serde_json::to_string(self.theme).unwrap_or_else(|_| "\"system\"".into());
+        let general_json = serde_json::json!({
+            "theme": self.theme,
+            "language": self.language,
+            "fontFamily": self.font_family.as_str(),
+        })
+        .to_string();
+        // 此阶段 documentElement 可能尚未创建；只传值，由 index.html 头部同步应用。
+        format!(
+            "window.__HIVE_INITIAL_THEME__ = {theme_json}; window.__HIVE_INITIAL_GENERAL_SETTINGS__ = {general_json};"
+        )
+    }
+}
+
+/// 语言白名单：合法值原样返回，缺失或非法回退 "zh-CN"。
+fn sanitize_language(language: Option<&str>) -> &'static str {
+    match language {
+        Some("zh-CN") => "zh-CN",
+        Some("zh-TW") => "zh-TW",
+        Some("en") => "en",
+        Some("ja") => "ja",
+        _ => "zh-CN",
+    }
+}
+
+/// 各主题 --bg 对应的 WebView 背景色（覆盖 HTML 解析前的原生白底）。
+/// system 不引入注册表/命令依赖，取默认深色 #141416；系统浅色由 index.html 内联媒体查询立即覆盖。
+fn theme_background(theme: &str) -> tauri::window::Color {
+    match theme {
+        "light" => tauri::window::Color(255, 251, 240, 255),
+        "warm" => tauri::window::Color(255, 246, 226, 255),
+        "night" => tauri::window::Color(30, 36, 48, 255),
+        "forest" => tauri::window::Color(242, 248, 240, 255),
+        "ocean" => tauri::window::Color(239, 247, 251, 255),
+        "sakura" => tauri::window::Color(253, 243, 246, 255),
+        "graphite" => tauri::window::Color(244, 244, 245, 255),
+        _ => tauri::window::Color(20, 20, 22, 255),
+    }
 }
 
 /// 读取上次退出时的主窗口状态（键缺失 / 非法值都按普通窗口化处理）。
@@ -1532,12 +1619,14 @@ fn open_convert_window(app: &AppHandle, paths: Vec<String>) {
         let _ = window.set_focus();
         return;
     }
+    let startup = StartupGeneralSettings::read(app);
     let _ = WebviewWindowBuilder::new(app, "convert", WebviewUrl::default())
         .title("Hive Viewer")
         .inner_size(1200.0, 820.0)
         .min_inner_size(900.0, 600.0)
         .center()
-        .initialization_script(startup_theme_script(app))
+        .background_color(startup.background)
+        .initialization_script(startup.script())
         .build();
 }
 

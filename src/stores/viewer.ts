@@ -86,6 +86,45 @@ export const DEFAULT_SHORTCUTS = {
   sendToHiveFolder: "insert", // 发送当前图片到 图片文件夹\hive-viewer
 };
 
+// 启动快照：Rust 建窗时已从 settings.json 同步读出的主题/语言/字体（普通浏览器下不存在）。
+// 在 reactive 初始化时合并、早于下方 generalSettings 的 deep watch 注册，因此不算用户编辑也不触发落盘；
+// generalSettingsEdited 保持 false，后续 loadSettings 仍会以磁盘完整值覆盖（除非用户已先行修改）。
+function readStartupGeneralSettings(): Partial<typeof DEFAULT_GENERAL_SETTINGS> {
+  const raw = (window as { __HIVE_INITIAL_GENERAL_SETTINGS__?: unknown })
+    .__HIVE_INITIAL_GENERAL_SETTINGS__;
+  if (!raw || typeof raw !== "object") {
+    return {};
+  }
+  const r = raw as Record<string, unknown>;
+  const out: Partial<typeof DEFAULT_GENERAL_SETTINGS> = {};
+  const themes: Theme[] = [
+    "system",
+    "dark",
+    "light",
+    "warm",
+    "night",
+    "forest",
+    "ocean",
+    "sakura",
+    "graphite",
+  ];
+  if (typeof r.theme === "string" && (themes as string[]).includes(r.theme)) {
+    out.theme = r.theme as Theme;
+  }
+  if (
+    r.language === "zh-CN" ||
+    r.language === "zh-TW" ||
+    r.language === "en" ||
+    r.language === "ja"
+  ) {
+    out.language = r.language as Locale;
+  }
+  if (typeof r.fontFamily === "string") {
+    out.fontFamily = r.fontFamily;
+  }
+  return out;
+}
+
 // 只读模式：独立转换窗口只读设置，不回写 settings.json，
 // 避免与主窗口的保存互相覆盖（两个 webview 各有一份模块状态，互不影响）。
 let settingsReadOnly = false;
@@ -150,7 +189,10 @@ export const useViewerStore = defineStore("viewer", () => {
   const slideshowEffectEdited = ref(false);
 
   // 一般设置（设置面板「一般」页；行为均已接线：见 App.vue 与下方翻页/删除逻辑）
-  const generalSettings = reactive({ ...DEFAULT_GENERAL_SETTINGS });
+  const generalSettings = reactive({
+    ...DEFAULT_GENERAL_SETTINGS,
+    ...readStartupGeneralSettings(),
+  });
   const generalSettingsEdited = ref(false);
 
   // 快捷键配置
@@ -1137,7 +1179,7 @@ export const useViewerStore = defineStore("viewer", () => {
     stopSlideshow();
   });
 
-  // main.ts 首屏挂载前等待设置读取，避免默认主题先绘制再切换。
+  // 异步读取磁盘设置；首屏不等它完成（主题/语言/字体已由启动快照预置），main.ts 挂载后即可继续回灌。
   const settingsReady = loadSettings();
   loadConvertSettings();
 

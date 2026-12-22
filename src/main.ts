@@ -1,7 +1,7 @@
 import { createApp } from "vue";
 import { createPinia } from "pinia";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
-import { setSettingsReadOnly, useViewerStore } from "./stores/viewer";
+import { setSettingsReadOnly } from "./stores/viewer";
 import App from "./App.vue";
 import ConvertWindow from "./ConvertWindow.vue";
 
@@ -21,13 +21,11 @@ if (isConvert) {
   setSettingsReadOnly();
 }
 
-async function bootstrap() {
+function bootstrap() {
   const app = createApp(isConvert ? ConvertWindow : App);
-  const pinia = createPinia();
-  app.use(pinia);
-  // 设置读取完成后再创建首屏，主题 effect 第一次拿到的就是持久化值。
-  await useViewerStore(pinia).settingsReady;
+  app.use(createPinia());
+  // 不等待 settingsReady：主题/语言/字体已由 Rust 启动快照预置，其余设置异步加载并以 *Edited 守卫保护。
   app.mount("#app");
 }
 
-void bootstrap();
+bootstrap();

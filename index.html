@@ -8,6 +8,39 @@
       // Rust 建窗时注入已保存主题；普通浏览器环境回退为跟随系统。
       document.documentElement.dataset.theme = window.__HIVE_INITIAL_THEME__ || "system";
     </script>
+    <style>
+      /* 首帧内联背景：与 global.css 各主题 --bg 一致，在 CSS bundle 加载前避免白底。 */
+      html {
+        background: #fffbf0;
+      }
+      html[data-theme="dark"],
+      html[data-theme="system"] {
+        background: #141416;
+      }
+      html[data-theme="night"] {
+        background: #1e2430;
+      }
+      html[data-theme="warm"] {
+        background: #fff6e2;
+      }
+      html[data-theme="forest"] {
+        background: #f2f8f0;
+      }
+      html[data-theme="ocean"] {
+        background: #eff7fb;
+      }
+      html[data-theme="sakura"] {
+        background: #fdf3f6;
+      }
+      html[data-theme="graphite"] {
+        background: #f4f4f5;
+      }
+      @media (prefers-color-scheme: light) {
+        html[data-theme="system"] {
+          background: #fffbf0;
+        }
+      }
+    </style>
   </head>
   <body>
     <div id="app"></div>

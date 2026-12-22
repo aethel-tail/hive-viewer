@@ -324,6 +324,8 @@ function onKeydown(e: KeyboardEvent) {
 }
 
 onMounted(async () => {
+  // 界面已挂载；启动行为仍等设置就绪，避免首图重采样、EXIF 和快捷键短暂使用默认值。
+  await store.settingsReady;
   window.addEventListener("keydown", onKeydown);
   // 捕获阶段：先于任何 stopPropagation 的按钮 handler 插入涟漪
   window.addEventListener("pointerdown", spawnRipple, true);
