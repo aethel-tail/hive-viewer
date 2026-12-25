@@ -61,7 +61,8 @@ watch(
 );
 const convertVisible = ref(false);
 
-function openSettings() {
+async function openSettings() {
+  await store.settingsReady;
   settingsLoaded.value = true;
   settingsVisible.value = true;
 }

@@ -27,6 +27,7 @@ watch(
       Object.assign(draft, store.generalSettings);
     }
   },
+  { immediate: true },
 );
 
 // 选主题立即生效并持久化，无需点「确定」
