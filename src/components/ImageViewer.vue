@@ -267,6 +267,12 @@ async function runHq(i: number) {
       continue;
     }
 
+    if (src.toLowerCase().endsWith(".jxr")) {
+      // shortcut: SDR JXR 也跳过 canvas HQ 回退，需细分时再让 prepare_jxr 返回 HDR 标记。
+      releaseHqPage(i, t.which);
+      continue;
+    }
+
     // 原生返回 null（普通 SDR 等）：走旧 canvas 降采样路径
     let result: HTMLCanvasElement | null = null;
     try {

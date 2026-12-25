@@ -179,7 +179,7 @@ let closingApp = false;
 
 // 拖入图片：Tauri 默认拦截 HTML5 拖放（dragDropEnabled），改用窗口 drag-drop 事件取文件路径
 const dragging = ref(false);
-const IMAGE_EXTS = ["jpg", "jpeg", "png", "gif", "webp", "bmp", "avif", "dng"];
+const IMAGE_EXTS = ["jpg", "jpeg", "png", "gif", "webp", "bmp", "avif", "dng", "jxr"];
 
 function isImagePath(p: string): boolean {
   const ext = p.split(".").pop()?.toLowerCase() ?? "";

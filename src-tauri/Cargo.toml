@@ -47,6 +47,20 @@ moxcms = "0.9"
 [target.'cfg(windows)'.dependencies]
 # 启动建窗前同步读取系统明暗（AppsUseLightTheme），避免 system 主题首帧黑闪
 winreg = "0.56"
+# JPEG XR（含 HDR/高位深）走系统自带 WMPhoto WIC 解码器；HDR 半精度源用 D2D/D3D11 标准效果链做 SDR 预览
+windows = { version = "0.62.2", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct2D",
+    "Win32_Graphics_Direct2D_Common",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Imaging",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
+] }
 
 # image 的 avif-native 依赖 crates.io 的 dav1d（C 库，需要 meson/ninja）。
 # 这里替换成 vendor/dav1d-shim：同名同版本的纯 Rust 垫片，内部 re-export

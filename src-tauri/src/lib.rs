@@ -13,9 +13,13 @@ use tauri_plugin_store::StoreExt;
 
 mod dng;
 mod hq;
+mod jxr;
+mod jxr_tone_map;
 mod self_update;
 
-const IMAGE_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "gif", "webp", "bmp", "avif", "dng"];
+const IMAGE_EXTENSIONS: &[&str] = &[
+    "jpg", "jpeg", "png", "gif", "webp", "bmp", "avif", "dng", "jxr",
+];
 
 static INITIAL_FILE: Mutex<Option<String>> = Mutex::new(None);
 /// 转换窗口的待处理路径：创建/通知前先写入，前端挂载后 drain，
@@ -219,12 +223,17 @@ mod tests {
         for name in ["a.dng", "b.DNG", "c.DnG"] {
             assert!(has_image_extension(Path::new(name)), "{} should be supported", name);
         }
-        for name in ["a.nef", "b.cr2", "c.cr3", "d.arw", "e.raf", "f.orf", "g.rw2"] {
+        for name in ["a.jxr", "b.JXR", "c.JxR"] {
+            assert!(has_image_extension(Path::new(name)), "{} should be supported", name);
+        }
+        for name in [
+            "a.nef", "b.cr2", "c.cr3", "d.arw", "e.raf", "f.orf", "g.rw2", "a.jxl", "b.JXL",
+        ] {
             assert!(!has_image_extension(Path::new(name)), "{} must stay unsupported", name);
         }
         assert_eq!(
-            convert_request(&argv(&["app.exe", "--convert", "shot.DNG", "notes.txt", "raw.nef"])),
-            Some(vec!["shot.DNG".to_string()])
+            convert_request(&argv(&["app.exe", "--convert", "shot.DNG", "view.JXR", "notes.txt", "raw.nef", "seq.jxl"])),
+            Some(vec!["shot.DNG".to_string(), "view.JXR".to_string()])
         );
     }
 
@@ -656,6 +665,10 @@ fn take_pending_convert() -> Option<Vec<String>> {
 #[tauri::command(async)]
 fn read_exif(path: String) -> Result<HashMap<String, String>, String> {
     let file = std::fs::File::open(&path).map_err(|e| format!("无法打开文件: {}", e))?;
+    // kamadak-exif 不识别 JXR 容器；方向由 WIC 元数据查询处理，EXIF 面板优雅留空。
+    if jxr::is_jxr(Path::new(&path)) {
+        return Ok(HashMap::new());
+    }
     let mut buf_reader = std::io::BufReader::new(file);
     let exif = match exif::Reader::new().read_from_container(&mut buf_reader) {
         Ok(exif) => exif,
@@ -696,6 +709,10 @@ fn read_exif(path: String) -> Result<HashMap<String, String>, String> {
 #[tauri::command]
 async fn image_dims(path: String) -> Result<(u32, u32), String> {
     tauri::async_runtime::spawn_blocking(move || {
+        if jxr::is_jxr(Path::new(&path)) {
+            let display = jxr::prepare_display(&path)?;
+            return Ok((display.width, display.height));
+        }
         if dng::is_dng(Path::new(&path)) {
             let display = dng::prepare_display(&path)?;
             return Ok((display.width, display.height));
@@ -950,6 +967,9 @@ fn apply_resize(img: DynamicImage, o: &ConvertOptions) -> Result<DynamicImage, S
 /// 提供解码器，Windows 上不需要 meson/ninja/NASM。grid/动画（avis）AVIF 仍不支持，
 /// 由 image/mp4parse 返回明确错误。
 fn decode_image(path: &str) -> Result<DynamicImage, String> {
+    if jxr::is_jxr(Path::new(path)) {
+        return jxr::decode_jxr(path);
+    }
     if is_animated_avif(path) {
         return Err("暂不支持动画 AVIF（avis），请先转换为静态图片".to_string());
     }
@@ -972,6 +992,10 @@ fn decode_image(path: &str) -> Result<DynamicImage, String> {
 
 /// 转换与代理预览共用的解码入口；DNG 回退到内嵌预览时，预览已校正方向。
 fn decode_for_processing(path: &str) -> Result<(DynamicImage, bool), String> {
+    if jxr::is_jxr(Path::new(path)) {
+        // decode_jxr 已应用 WIC Orientation，转换与预览均不再二次旋转。
+        return jxr::decode_jxr(path).map(|img| (img, false));
+    }
     if dng::is_dng(Path::new(path)) {
         dng::decode_for_convert(path)
     } else {
@@ -1107,6 +1131,14 @@ async fn prepare_dng(path: String) -> Result<dng::DngDisplay, String> {
     tauri::async_runtime::spawn_blocking(move || dng::prepare_display(&path))
         .await
         .map_err(|e| format!("准备 DNG 显示失败: {}", e))?
+}
+
+/// 主查看器的 JXR 显示准备：SDR 走 WIC 32bpp PNG，HDR half-float 走 BT.709 PQ 16bit PNG。
+#[tauri::command]
+async fn prepare_jxr(path: String) -> Result<jxr::JxrDisplay, String> {
+    tauri::async_runtime::spawn_blocking(move || jxr::prepare_display(&path))
+        .await
+        .map_err(|e| format!("准备 JXR 显示失败: {}", e))?
 }
 
 #[tauri::command]
@@ -1829,6 +1861,7 @@ pub fn run() {
             read_exif,
             image_dims,
             prepare_dng,
+            prepare_jxr,
             hq::prepare_hq,
             update_convert_settings,
             convert_image,

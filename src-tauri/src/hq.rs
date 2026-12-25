@@ -176,7 +176,7 @@ fn cicp_bytes(cicp: &png::CodingIndependentCodePoints) -> [u8; 4] {
     ]
 }
 
-fn make_cicp(color_primaries: u8, transfer_function: u8) -> png::CodingIndependentCodePoints {
+pub(crate) fn make_cicp(color_primaries: u8, transfer_function: u8) -> png::CodingIndependentCodePoints {
     png::CodingIndependentCodePoints {
         color_primaries,
         transfer_function,
@@ -236,9 +236,9 @@ fn is_wide_gamut_chrm(c: &png::SourceChromaticities) -> bool {
 }
 
 #[derive(Clone, Default)]
-struct PngColorMeta {
+pub(crate) struct PngColorMeta {
     icc_profile: Option<Vec<u8>>,
-    cicp: Option<png::CodingIndependentCodePoints>,
+    pub(crate) cicp: Option<png::CodingIndependentCodePoints>,
     mdcv: Option<png::MasteringDisplayColorVolume>,
     clli: Option<png::ContentLightLevelInfo>,
     gamma: Option<png::ScaledFloat>,
@@ -379,7 +379,7 @@ fn decode_png_rgba16(path: &Path) -> Result<(Rgba16Image, PngColorMeta), String>
 }
 
 /// 将 RGBA16 编码为 16bit PNG（保留 ICC/gAMA/cHRM；cICP/mDCV/cLLI 在 header 后、IDAT 前写）。
-fn encode_png16_to_vec(img: &Rgba16Image, meta: &PngColorMeta) -> Result<Vec<u8>, String> {
+pub(crate) fn encode_png16_to_vec(img: &Rgba16Image, meta: &PngColorMeta) -> Result<Vec<u8>, String> {
     check_rgba16_dims(img.width(), img.height())?;
     let mut info = png::Info::with_size(img.width(), img.height());
     info.color_type = png::ColorType::Rgba;
@@ -1258,6 +1258,10 @@ pub(crate) fn prepare_hq_sync(
         return Ok(None);
     }
     let path = Path::new(path_str);
+    if crate::jxr::is_jxr(path) {
+        let display = crate::jxr::prepare_display(path_str)?;
+        return prepare_hq_sync(&display.path, target_w, target_h, algorithm);
+    }
     let algo = Algo::from_name(algorithm);
     let Some(plan) = classify(path, path_str, tw, th, algo)? else {
         return Ok(None);

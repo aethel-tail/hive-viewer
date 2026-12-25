@@ -16,7 +16,9 @@ use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// 与 src-tauri 的 IMAGE_EXTENSIONS 保持一致（ASCII 大小写不敏感）。
-const IMAGE_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "gif", "webp", "bmp", "avif", "dng"];
+const IMAGE_EXTENSIONS: &[&str] = &[
+    "jpg", "jpeg", "png", "gif", "webp", "bmp", "avif", "dng", "jxr",
+];
 
 use windows::core::*;
 use windows::Win32::Foundation::*;
@@ -319,6 +321,20 @@ fn is_image_path(path: &str) -> bool {
         .and_then(|e| e.to_str())
         .map(|ext| IMAGE_EXTENSIONS.iter().any(|known| ext.eq_ignore_ascii_case(known)))
         .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_image_path;
+
+    #[test]
+    fn image_paths_include_jxr_case_insensitively_but_not_jxl() {
+        assert!(is_image_path("C:\\pics\\a.jxr"));
+        assert!(is_image_path("C:\\pics\\b.JXR"));
+        assert!(is_image_path("C:\\pics\\c.JxR"));
+        assert!(!is_image_path("C:\\pics\\d.jxl"));
+        assert!(!is_image_path("C:\\pics\\e.JXL"));
+    }
 }
 
 /// 选中项里所有支持图片的文件系统路径（顺序与资源管理器一致）。

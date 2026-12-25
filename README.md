@@ -10,8 +10,9 @@ Hive Viewer（蜂巢看图）是一个面向 Windows 的极简桌面图片浏览
 
 **浏览**
 
-- 支持 `jpg` `jpeg` `png` `gif` `webp` `bmp` `avif` `dng`，目录内按自然顺序排序（`1, 2, 10` 而不是 `1, 10, 2`）
+- 支持 `jpg` `jpeg` `png` `gif` `webp` `bmp` `avif` `dng` `jxr`，目录内按自然顺序排序（`1, 2, 10` 而不是 `1, 10, 2`）
 - DNG（Adobe Digital Negative）：浏览时优先提取相机内嵌预览（无可用大预览时用纯 Rust 的 `rawler` 完整显影），自动按 EXIF 方向校正，显示尺寸以实际位图为准；也可作为格式转换的输入（完整 RAW 解码 + PPG 去马赛克）
+- JPEG XR（`.jxr`，含 64bpp 半精度 HDR 文件）：通过 Windows 自带 WMPhoto WIC 解码；主查看器浏览时，64bpp 半精度 HDR 源保留 scRGB 原始绝对亮度编码为 BT.709 PQ（ST2084）16bit PNG（cICP 1/16），由 Windows / Chromium 在 HDR 桌面下直接合成显示，SDR 源输出 RGBA8 PNG；格式转换与预览仍走 Direct2D HDR→SDR 色调映射输出 8bit；输出格式列表不新增 JXR
 - 打开方式：按钮选择文件 / 文件夹、把文件拖进窗口、从资源管理器「打开方式」打开、命令行传入路径
 - 双缓冲渲染：新图解码完成后再切换，上一张保持可见，翻页不闪黑
 - 适配窗口/缩小时的大图会按显示分辨率做高画质重采样（大倍率缩小时为分步预滤波 + Lanczos3 收尾），观感比浏览器默认缩放更锐利；生成在后台完成，不影响翻页与缩放流畅度
@@ -36,7 +37,7 @@ Hive Viewer（蜂巢看图）是一个面向 Windows 的极简桌面图片浏览
 - 输出格式：AVIF / WebP / JPEG / PNG / BMP
 - 旋转（按 EXIF 自动 / 90° / 180°）与缩放（contain / fit-width / pad 留白 / crop 裁剪 / stretch 拉伸）
 - 按格式提供质量或无损选项；重名不覆盖原文件，自动追加 `_1`、`_2`
-- 扩展名与实际格式不符的图片（例如 PNG 改名成 `.jpg`）也能正常转换：解码按文件内容识别格式，不依赖扩展名
+- 扩展名与实际格式不符的图片（例如 PNG 改名成 `.jpg`）也能正常转换：普通图片解码按文件内容识别格式（DNG/JXR 走各自的格式路由）
 - AVIF 可浏览、可作为转换的输入与输出：解码走纯 Rust 的 dav1d（re_rav1d），不需要 meson/ninja/NASM 工具链；容器里的 irot/imir 方向会自动校正。仍不支持 grid（分块拼接）与动画（avis）AVIF，这类文件会返回明确错误
 - 资源管理器里多选图片 → 右键「格式转换」可整批转换：一个设置对话框依次处理全部图片，单张失败不中断，结束后汇总成功/失败数量
 - 转换设置（旋转 / 缩放 / 格式 / 质量 / 输出位置 / 文件名前缀）会持久化，重启后沿用；主窗口与独立转换窗口共用同一份持久化设置，任一窗口的修改都会实时同步到另一窗口
@@ -166,6 +167,7 @@ pnpm exec oxfmt .
 - 仓库暂无端到端测试（32 个 Rust 单元测试 + 1 个默认忽略的本地 `frame_02.dng` 样本测试，可用 `cargo test -- --ignored` 运行）
 - 自更新安装无需操作安装向导，但右键菜单注册需要管理员权限，因此系统仍可能显示 UAC 与安装进度窗口
 - DNG 仅支持浏览与作为转换输入（输出仍为 AVIF / WebP / JPEG / PNG / BMP），不开放 NEF / CR2 / ARW 等其它 RAW 扩展名
+- JXR 同样只作为浏览与转换输入：主查看器显示代理中，64bpp 半精度 HDR 源按原始 scRGB 半精度像素（1.0 = 80 nits）直接做 ST2084 PQ OETF 编码为 16bit PNG，仅带 cICP（BT.709 / PQ，matrix 0，full range），不写 ICC / mDCV / cLLI，也不读取显示器 EDID/ICC 或按屏幕峰值亮度压暗，缩放 HQ 缓存同样保留 16bit PQ；格式转换与预览则先用 WIC 转换到 scRGB，以 CPU 亮度直方图 99.99% 分位估算 MaxCLL，经 Direct2D 标准 `HdrToneMap`（InputMaxLuminance=MaxCLL、OutputMaxLuminance=203 nits、DisplayMode=HDR）与 `WhiteLevelAdjustment`（InputWhiteLevel=80 nits、OutputWhiteLevel=203 nits）映射后按 sRGB OETF 输出 8bit；普通 SDR 源格式走 WIC FormatConverter 默认 32bpp 转换；方向优先读取 WIC `System.Photo.Orientation` 元数据（VT_UI2）并只应用一次，读不到时按方向 1 处理；EXIF 面板对 JXR 返回空信息
 
 ## 许可证
 

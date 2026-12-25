@@ -92,6 +92,13 @@
         "description": "Adobe Digital Negative image file",
         "role": "Viewer",
         "mimeType": "image/x-adobe-dng"
+      },
+      {
+        "ext": ["jxr"],
+        "name": "JPEG XR Image",
+        "description": "JPEG XR image file",
+        "role": "Viewer",
+        "mimeType": "image/jxr"
       }
     ],
     "windows": {
