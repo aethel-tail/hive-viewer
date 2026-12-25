@@ -553,9 +553,12 @@ fn parse_clli(data: &[u8]) -> Option<png::ContentLightLevelInfo> {
     if data.len() != 4 {
         return None;
     }
+    // AVIF/HEIF clli 单位为 cd/m²（nit），PNG cLLI 单位为 0.0001 cd/m²，需乘 10_000。
     Some(png::ContentLightLevelInfo {
-        max_content_light_level: u32::from(u16::from_be_bytes(data[..2].try_into().unwrap())),
-        max_frame_average_light_level: u32::from(u16::from_be_bytes(data[2..].try_into().unwrap())),
+        max_content_light_level: u32::from(u16::from_be_bytes(data[..2].try_into().unwrap()))
+            * 10_000,
+        max_frame_average_light_level: u32::from(u16::from_be_bytes(data[2..].try_into().unwrap()))
+            * 10_000,
     })
 }
 
@@ -1221,6 +1224,9 @@ fn prune_disk_cache(dir: &Path, keep: &Path) {
     }
 }
 
+// HQ 产物算法/元数据格式版本：修复 AVIF cLLI 单位后递增，使旧错误缓存不再命中（不删旧文件）。
+const HQ_CACHE_VERSION: u32 = 2;
+
 fn cache_key(path: &Path, tw: u32, th: u32, algo: Algo, ext: &str) -> Result<String, String> {
     let meta = fs::metadata(path).map_err(|e| format!("读取源文件信息失败: {}", e))?;
     let mtime_nanos = meta
@@ -1232,6 +1238,7 @@ fn cache_key(path: &Path, tw: u32, th: u32, algo: Algo, ext: &str) -> Result<Str
     let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     (
+        HQ_CACHE_VERSION,
         canonical.to_string_lossy().as_ref(),
         meta.len(),
         mtime_nanos,
@@ -1737,12 +1744,30 @@ mod tests {
         let mut parsed = (None, None);
         walk_avif_metadata_boxes(&bytes, 0, &mut parsed);
         assert_eq!(parsed.0, Some(sample_mdcv()));
+        let clli = parsed.1.unwrap();
         assert_eq!(
-            parsed
-                .1
-                .map(|v| (v.max_content_light_level, v.max_frame_average_light_level)),
-            Some((10_000, 1_000))
+            (clli.max_content_light_level, clli.max_frame_average_light_level),
+            (100_000_000, 10_000_000)
         );
+        assert!(parse_clli(&[0x27, 0x10]).is_none());
+
+        // AVIF nit 值经 HQ PNG16 写出/回读后保持 PNG 0.0001 cd/m² 单位，mDCV/cICP 不受影响。
+        let cicp = make_cicp(9, 16);
+        let meta = PngColorMeta {
+            cicp: Some(cicp),
+            mdcv: Some(sample_mdcv()),
+            clli: Some(clli),
+            ..PngColorMeta::default()
+        };
+        let img = Rgba16Image::from_pixel(8, 8, image::Rgba([30_000, 10_000, 40_000, 65_535]));
+        let png_bytes = encode_png16_to_vec(&img, &meta).unwrap();
+        let reader = png::Decoder::new(Cursor::new(&png_bytes))
+            .read_info()
+            .unwrap();
+        let info = reader.info();
+        assert_eq!(info.content_light_level, Some(clli));
+        assert_eq!(info.mastering_display_color_volume, meta.mdcv);
+        assert_eq!(info.coding_independent_code_points, meta.cicp);
 
         let mut truncated = (None, None);
         walk_avif_metadata_boxes(&[0, 0, 0, 4], 0, &mut truncated);
