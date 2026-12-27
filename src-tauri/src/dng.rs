@@ -4,26 +4,26 @@
 //! - 生成的显示 JPEG 按「路径 + 文件大小 + mtime」做指纹缓存，源文件变更不会命中旧缓存；
 //!   内存 LRU 与磁盘缓存目录均有小上限，产物通过 asset 协议供 `<img>` 直接加载。
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::hash::{Hash, Hasher};
-use std::io::{BufWriter, Cursor, Write};
+use std::io::{BufReader, BufWriter, Cursor, Read, Seek, SeekFrom, Write};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, LazyLock, Mutex, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use image::{DynamicImage, ImageFormat};
 use rawler::decoders::{Orientation, RawDecodeParams};
 use rawler::formats::tiff::reader::TiffReader;
-use rawler::formats::tiff::GenericTiffReader;
+use rawler::formats::tiff::{GenericTiffReader, IFD};
 use rawler::imgop::chromatic_adaption::adapt_bradford;
 use rawler::imgop::develop::RawDevelop;
 use rawler::imgop::matrix::{IDENTITY_MATRIX_3, multiply, transform_1d};
 use rawler::imgop::xyz::Illuminant;
 use rawler::rawsource::RawSource;
-use rawler::tags::{DngTag, ExifTag};
+use rawler::tags::{DngTag, ExifTag, TiffCommonTag};
 use serde::Serialize;
 
 /// 内嵌预览长边达到该阈值才直接作为主查看器显示位图，避免把 160×120 缩略图放大到全屏。
@@ -57,6 +57,32 @@ struct CacheEntry {
 }
 
 static DISPLAY_CACHE: Mutex<VecDeque<CacheEntry>> = Mutex::new(VecDeque::new());
+static INFLIGHT_LOCKS: LazyLock<Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn acquire_path_lock(path: &Path) -> Arc<Mutex<()>> {
+    let mut map = INFLIGHT_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    map.retain(|_, v| v.strong_count() > 0);
+    if let Some(lock) = map.get(path).and_then(Weak::upgrade) {
+        return lock;
+    }
+    let lock = Arc::new(Mutex::new(()));
+    map.insert(path.to_path_buf(), Arc::downgrade(&lock));
+    lock
+}
+
+fn lookup_display_cache(stamp: &SourceStamp) -> Option<DngDisplay> {
+    let mut cache = DISPLAY_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let idx = cache.iter().position(|e| e.stamp == *stamp)?;
+    let entry = cache.remove(idx).expect("index checked");
+    if Path::new(&entry.display.path).is_file() {
+        let display = entry.display.clone();
+        cache.push_front(entry);
+        return Some(display);
+    }
+    // 磁盘配额回收或外部清理可能先删掉文件，不能继续返回失效的 asset URL。
+    None
+}
 
 pub fn is_dng(path: &Path) -> bool {
     if path
@@ -68,7 +94,6 @@ pub fn is_dng(path: &Path) -> bool {
     }
     // 扩展名被改过但内容仍是 DNG（TIFF 头 + DNGVersion 标签）。
     // 只先读 4 字节魔数：普通 JPEG/PNG/AVIF 在这里立即返回，绝不整文件读入。
-    use std::io::{Read, Seek};
     let Ok(mut file) = fs::File::open(path) else {
         return false;
     };
@@ -248,13 +273,113 @@ pub(crate) fn normalized_cam_to_target(m_xyz_to_cam: [[f32; 3]; 3], target: [[f3
     rawler::imgop::matrix::normalize(multiply(&m_xyz_to_cam, &target))
 }
 
+/// 对文件的一段连续字节视图提供 Read + Seek，供 JPEG 尺寸/EXIF 只读头解析复用，避免整段读入内存。
+struct SliceReader<'a, R> {
+    inner: &'a mut R,
+    base: u64,
+    len: u64,
+    pos: u64,
+}
+
+impl<'a, R: Read + Seek> SliceReader<'a, R> {
+    fn new(inner: &'a mut R, base: u64, len: u64) -> std::io::Result<Self> {
+        inner.seek(SeekFrom::Start(base))?;
+        Ok(Self {
+            inner,
+            base,
+            len,
+            pos: 0,
+        })
+    }
+}
+
+impl<R: Read> Read for SliceReader<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let remain = self.len.saturating_sub(self.pos) as usize;
+        if remain == 0 {
+            return Ok(0);
+        }
+        let max = buf.len().min(remain);
+        let n = self.inner.read(&mut buf[..max])?;
+        self.pos = self.pos.saturating_add(n as u64);
+        Ok(n)
+    }
+}
+
+impl<R: Seek> Seek for SliceReader<'_, R> {
+    fn seek(&mut self, style: SeekFrom) -> std::io::Result<u64> {
+        let next: i128 = match style {
+            SeekFrom::Start(off) => off as i128,
+            SeekFrom::End(off) => self.len as i128 + off as i128,
+            SeekFrom::Current(off) => self.pos as i128 + off as i128,
+        };
+        if next < 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "seek before start of slice",
+            ));
+        }
+        let next = next as u64;
+        let target = self.base.checked_add(next).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "slice seek overflow")
+        })?;
+        self.inner.seek(SeekFrom::Start(target))?;
+        self.pos = next;
+        Ok(self.pos)
+    }
+}
+
+fn jpeg_self_orientation_from_reader<R: std::io::BufRead + Seek>(reader: &mut R) -> Option<u32> {
+    let exif = exif::Reader::new().read_from_container(reader).ok()?;
+    exif.get_field(exif::Tag::Orientation, exif::In::PRIMARY)
+        .and_then(|f| f.value.get_uint(0))
+        .filter(|o| matches!(o, 2..=8))
+}
+
+fn jpeg_dims_and_orientation(bytes: &[u8]) -> Option<(u32, u32, Option<u32>)> {
+    let (w, h) = image::ImageReader::with_format(Cursor::new(bytes), ImageFormat::Jpeg)
+        .into_dimensions()
+        .ok()?;
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let orientation = jpeg_self_orientation_from_reader(&mut Cursor::new(bytes));
+    let (ow, oh) = if orientation.is_some_and(|o| matches!(o, 5..=8)) {
+        (h, w)
+    } else {
+        (w, h)
+    };
+    Some((ow, oh, orientation))
+}
+
+fn jpeg_slice_dims(file: &mut fs::File, base: u64, len: u64) -> Option<(u32, u32)> {
+    if len < 2 {
+        return None;
+    }
+    file.seek(SeekFrom::Start(base)).ok()?;
+    let mut magic = [0u8; 2];
+    file.read_exact(&mut magic).ok()?;
+    if magic != [0xFF, 0xD8] {
+        return None;
+    }
+    let mut buf = BufReader::new(SliceReader::new(file, base, len).ok()?);
+    let (w, h) = image::ImageReader::with_format(&mut buf, ImageFormat::Jpeg)
+        .into_dimensions()
+        .ok()?;
+    if w == 0 || h == 0 {
+        return None;
+    }
+    buf.seek(SeekFrom::Start(0)).ok()?;
+    let orientation = jpeg_self_orientation_from_reader(&mut buf);
+    Some(if orientation.is_some_and(|o| matches!(o, 5..=8)) { (h, w) } else { (w, h) })
+}
+
 /// 读取嵌入在 IFD 里的独立 JPEG（JPEGInterchangeFormat 0x0201 / 0x0202）。
-/// 部分相机把大尺寸预览放在 ExifIFD / SubIFD 的这两个标签里，rawler 的
-/// preview_image 只查 SubIFD，这里补齐并返回最大的一张。
+/// 先仅读 JPEG 头部比较面积，再只解码最大的一张可用预览。
 fn extract_jpeg_interchange(source: &RawSource) -> Option<DynamicImage> {
     let mut cursor = Cursor::new(source.buf());
     let tiff = GenericTiffReader::new(&mut cursor, 0, 0, None, &[]).ok()?;
-    let mut best: Option<DynamicImage> = None;
+    let mut candidates: Vec<(&[u8], u64, Option<u32>)> = Vec::new();
     for chain in tiff.chains() {
         for ifd in chain.find_ifds_with_tag(ExifTag::JPEGInterchangeFormat) {
             let Some(offset) = ifd
@@ -275,66 +400,214 @@ fn extract_jpeg_interchange(source: &RawSource) -> Option<DynamicImage> {
             if !buf.starts_with(&[0xFF, 0xD8]) {
                 continue;
             }
-            let Ok(img) = image::load_from_memory_with_format(buf, ImageFormat::Jpeg) else {
+            let Some((ow, oh, orientation)) = jpeg_dims_and_orientation(buf) else {
                 continue;
             };
-            // 独立 JPEG 若自带 EXIF 方向则按自身方向校正；无 EXIF 的内嵌预览已是显示方向，
-            // 绝不能再套 RAW IFD 的方向（否则双重旋转）。
-            let oriented = jpeg_self_orientation(buf)
-                .and_then(|o| crate::orientation_transform(&img, o))
-                .unwrap_or(img);
-            if best.as_ref().is_none_or(|prev| {
-                oriented.width() as u64 * oriented.height() as u64
-                    > prev.width() as u64 * prev.height() as u64
-            }) {
-                best = Some(oriented);
-            }
+            candidates.push((buf, ow as u64 * oh as u64, orientation));
+        }
+    }
+    candidates.sort_by_key(|c| std::cmp::Reverse(c.1));
+    for (buf, _, orientation) in candidates {
+        let Ok(img) = image::load_from_memory_with_format(buf, ImageFormat::Jpeg) else {
+            continue;
+        };
+        // 独立 JPEG 若自带 EXIF 方向则按自身方向校正；无 EXIF 的内嵌预览已是显示方向，
+        // 绝不能再套 RAW IFD 的方向（否则双重旋转）。
+        let oriented = orientation
+            .and_then(|o| crate::orientation_transform(&img, o))
+            .unwrap_or(img);
+        return Some(oriented);
+    }
+    None
+}
+
+/// 优先提取内嵌预览：SubIFD 预览 → JPEGInterchangeFormat → 根 IFD 缩略图。
+/// 任一阶段长边达到 MIN_VIEWER_PREVIEW_EDGE 即短路返回，避免多余解码。
+pub fn extract_embedded_preview(source: &RawSource) -> Option<DynamicImage> {
+    let area = |img: &DynamicImage| img.width() as u64 * img.height() as u64;
+    let mut best: Option<DynamicImage> = None;
+    let decoder = rawler::get_decoder(source).ok();
+    let params = RawDecodeParams::default();
+
+    if let Some(preview) = decoder
+        .as_ref()
+        .and_then(|d| d.preview_image(source, &params).ok().flatten())
+        .filter(|img| img.width() > 0 && img.height() > 0)
+    {
+        if preview.width().max(preview.height()) >= MIN_VIEWER_PREVIEW_EDGE {
+            return Some(preview);
+        }
+        best = Some(preview);
+    }
+
+    if let Some(jpeg) = extract_jpeg_interchange(source)
+        .filter(|img| img.width() > 0 && img.height() > 0)
+    {
+        if best.as_ref().is_none_or(|prev| area(&jpeg) > area(prev)) {
+            best = Some(jpeg);
+        }
+        if best
+            .as_ref()
+            .is_some_and(|img| img.width().max(img.height()) >= MIN_VIEWER_PREVIEW_EDGE)
+        {
+            return best;
+        }
+    }
+
+    if let Some(thumb) = decoder
+        .as_ref()
+        .and_then(|d| d.thumbnail_image(source, &params).ok().flatten())
+        .filter(|img| img.width() > 0 && img.height() > 0)
+    {
+        if best.as_ref().is_none_or(|prev| area(&thumb) > area(prev)) {
+            best = Some(thumb);
         }
     }
     best
 }
 
-fn jpeg_self_orientation(bytes: &[u8]) -> Option<u32> {
-    let exif = exif::Reader::new()
-        .read_from_container(&mut Cursor::new(bytes))
-        .ok()?;
-    exif.get_field(exif::Tag::Orientation, exif::In::PRIMARY)
-        .and_then(|f| f.value.get_uint(0))
-        .filter(|o| matches!(o, 2..=8))
+fn ifd_dims(ifd: &IFD) -> Option<(u32, u32)> {
+    let w = ifd.get_entry(TiffCommonTag::ImageWidth)?.force_u32(0);
+    let h = ifd.get_entry(TiffCommonTag::ImageLength)?.force_u32(0);
+    (w > 0 && h > 0).then_some((w, h))
 }
 
-/// 优先提取内嵌预览：rawler 的 SubIFD / 根 IFD 缩略图 + JPEGInterchangeFormat。
-/// 返回面积最大且至少 1×1 的预览。
-pub fn extract_embedded_preview(source: &RawSource) -> Option<DynamicImage> {
-    let mut best: Option<DynamicImage> = None;
-    if let Ok(decoder) = rawler::get_decoder(source) {
-        let params = RawDecodeParams::default();
-        for candidate in [
-            decoder.preview_image(source, &params).ok().flatten(),
-            decoder.thumbnail_image(source, &params).ok().flatten(),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            if candidate.width() > 0
-                && candidate.height() > 0
-                && best.as_ref().is_none_or(|prev| {
-                    candidate.width() as u64 * candidate.height() as u64
-                        > prev.width() as u64 * prev.height() as u64
-                })
-            {
-                best = Some(candidate);
+fn raw_ifd_developed_dims(raw: &IFD) -> Option<(u32, u32)> {
+    if raw.has_entry(DngTag::DefaultCropOrigin) {
+        if let Some(size) = raw.get_entry(DngTag::DefaultCropSize) {
+            if size.count() >= 2 {
+                let cw = size.force_u32(0);
+                let ch = size.force_u32(1);
+                if cw > 0 && ch > 0 {
+                    return Some((cw, ch));
+                }
             }
         }
     }
-    if let Some(jpeg) = extract_jpeg_interchange(source) {
-        if best.as_ref().is_none_or(|prev| {
-            jpeg.width() as u64 * jpeg.height() as u64 > prev.width() as u64 * prev.height() as u64
-        }) {
-            best = Some(jpeg);
+    if let Some(area) = raw.get_entry(DngTag::ActiveArea) {
+        if area.count() >= 4 {
+            let top = area.force_u32(0);
+            let left = area.force_u32(1);
+            let bottom = area.force_u32(2);
+            let right = area.force_u32(3);
+            if right > left && bottom > top {
+                return Some((right - left, bottom - top));
+            }
         }
     }
-    best.filter(|img| img.width() > 0 && img.height() > 0)
+    ifd_dims(raw)
+}
+
+/// 只读 TIFF/IFD 与内嵌 JPEG 头探测 DNG 显示尺寸，不解码像素、不写缓存文件。
+/// 预览优先级与方向语义与 `prepare_display` 保持一致。
+pub fn read_dims(path: &str) -> Result<(u32, u32), String> {
+    let p = Path::new(path);
+    let stamp = source_stamp(p)?;
+    if let Some(display) = lookup_display_cache(&stamp) {
+        return Ok((display.width, display.height));
+    }
+    let file = fs::File::open(p).map_err(|e| format!("打开 DNG 失败: {}", e))?;
+    let mut reader = BufReader::new(file);
+    let tiff = GenericTiffReader::new(&mut reader, 0, 0, None, &[])
+        .map_err(|e| format!("解析 DNG 头部失败: {}", e))?;
+    let mut file = reader.into_inner();
+
+    let mut best_preview: Option<(u32, u32)> = None;
+    let consider_preview = |best: &mut Option<(u32, u32)>, dims: (u32, u32)| {
+        if best.is_none_or(|prev| {
+            dims.0 as u64 * dims.1 as u64 > prev.0 as u64 * prev.1 as u64
+        }) {
+            *best = Some(dims);
+        }
+    };
+
+    // 1. SubIFD 预览（与 rawler DngDecoder::preview_image 一致）
+    if let Some(sub_ifds) = tiff.root_ifd().get_sub_ifd_all(TiffCommonTag::SubIFDs) {
+        if let Some(dims) = sub_ifds
+            .iter()
+            .find(|ifd| {
+                ifd.get_entry(TiffCommonTag::NewSubFileType)
+                    .map(|e| e.force_u32(0))
+                    == Some(1)
+            })
+            .and_then(ifd_dims)
+        {
+            if dims.0.max(dims.1) >= MIN_VIEWER_PREVIEW_EDGE {
+                return Ok(dims);
+            }
+            consider_preview(&mut best_preview, dims);
+        }
+    }
+
+    // 2. JPEGInterchangeFormat 独立内嵌 JPEG（只读头 + 自身 EXIF 方向）
+    for chain in tiff.chains() {
+        for ifd in chain.find_ifds_with_tag(ExifTag::JPEGInterchangeFormat) {
+            let Some(offset) = ifd
+                .get_entry(ExifTag::JPEGInterchangeFormat)
+                .map(|e| e.value.force_u64(0))
+            else {
+                continue;
+            };
+            let Some(len) = ifd
+                .get_entry(ExifTag::JPEGInterchangeFormatLength)
+                .map(|e| e.value.force_u64(0))
+            else {
+                continue;
+            };
+            if let Some(dims) = jpeg_slice_dims(&mut file, offset.saturating_add(ifd.base as u64), len) {
+                consider_preview(&mut best_preview, dims);
+            }
+        }
+    }
+    if let Some(dims) = best_preview {
+        if dims.0.max(dims.1) >= MIN_VIEWER_PREVIEW_EDGE {
+            return Ok(dims);
+        }
+    }
+
+    // 3. 根 IFD 缩略图（与 rawler DngDecoder::thumbnail_image 一致）
+    if tiff
+        .root_ifd()
+        .get_entry(TiffCommonTag::NewSubFileType)
+        .map(|e| e.force_u16(0))
+        == Some(1)
+    {
+        if let Some(dims) = ifd_dims(tiff.root_ifd()) {
+            consider_preview(&mut best_preview, dims);
+            if let Some(best) = best_preview {
+                if best.0.max(best.1) >= MIN_VIEWER_PREVIEW_EDGE {
+                    return Ok(best);
+                }
+            }
+        }
+    }
+
+    // 4. 完整 RAW 显影尺寸（与 rawler DngDecoder::get_raw_ifd + Orientation 一致）
+    let raw_ifd = tiff
+        .find_ifds_with_tag(TiffCommonTag::Compression)
+        .into_iter()
+        .find(|ifd| {
+            let compression = ifd
+                .get_entry(TiffCommonTag::Compression)
+                .map(|e| e.force_u32(0))
+                .unwrap_or(0);
+            let subsampled = ifd
+                .get_entry(TiffCommonTag::NewSubFileType)
+                .is_some_and(|e| e.force_u32(0) & 1 != 0);
+            !subsampled && matches!(compression, 1 | 7 | 8 | 0x884c | 52546)
+        });
+    if let Some(raw) = raw_ifd {
+        if let Some((w, h)) = raw_ifd_developed_dims(raw) {
+            let orientation = tiff
+                .root_ifd()
+                .get_entry(TiffCommonTag::Orientation)
+                .map(|e| e.force_u32(0))
+                .unwrap_or(1);
+            return Ok(if matches!(orientation, 5..=8) { (h, w) } else { (w, h) });
+        }
+    }
+
+    best_preview.ok_or_else(|| "无法读取 DNG 尺寸".to_string())
 }
 
 fn write_display_jpeg(img: &DynamicImage, stamp: &SourceStamp) -> Result<DngDisplay, String> {
@@ -384,8 +657,12 @@ fn prune_disk_cache(dir: &Path, keep: &Path) {
         .into_iter()
         .flatten()
         .filter_map(|e| e.ok())
-        .filter(|e| e.file_name().to_string_lossy().starts_with("dng_"))
         .filter_map(|e| {
+            let name = e.file_name();
+            let s = name.to_string_lossy();
+            if !s.starts_with("dng_") || !s.ends_with(".jpg") || s.ends_with(".tmp.jpg") {
+                return None;
+            }
             let meta = e.metadata().ok()?;
             Some((e.path(), meta.len(), meta.modified().ok()?))
         })
@@ -400,19 +677,17 @@ fn prune_disk_cache(dir: &Path, keep: &Path) {
     }
 }
 
-/// 主查看器用的 DNG 显示路径 + 实际位图尺寸（带源文件指纹缓存）。
+/// 主查看器用的 DNG 显示路径 + 实际位图尺寸（带源文件指纹缓存与按路径并发去重）。
 pub fn prepare_display(path: &str) -> Result<DngDisplay, String> {
     let stamp = source_stamp(Path::new(path))?;
-    if let Ok(mut cache) = DISPLAY_CACHE.lock() {
-        if let Some(idx) = cache.iter().position(|e| e.stamp == stamp) {
-            let entry = cache.remove(idx).expect("index checked");
-            let display = entry.display.clone();
-            cache.push_front(entry);
-            if Path::new(&display.path).is_file() {
-                return Ok(display);
-            }
-            // 磁盘配额回收或外部清理可能先删掉文件，不能继续返回失效的 asset URL。
-        }
+    if let Some(display) = lookup_display_cache(&stamp) {
+        return Ok(display);
+    }
+
+    let path_lock = acquire_path_lock(&stamp.path);
+    let _inflight = path_lock.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(display) = lookup_display_cache(&stamp) {
+        return Ok(display);
     }
 
     let source = RawSource::new(Path::new(path)).map_err(|e| format!("打开 DNG 失败: {}", e))?;
@@ -724,6 +999,41 @@ mod tests {
     }
 
     #[test]
+    fn read_dims_matches_display_without_populating_cache() {
+        let bytes = build_synthetic_dng(24, 16, 6, None);
+        let file = TempDng::new("dims-raw", &bytes);
+        let path = file.0.to_str().unwrap();
+        let stamp = source_stamp(&file.0).unwrap();
+        assert_eq!(read_dims(path).unwrap(), (16, 24));
+        assert!(lookup_display_cache(&stamp).is_none());
+
+        let mut large_jpeg = Cursor::new(Vec::new());
+        DynamicImage::ImageRgb8(srgb_test_image(1200, 800))
+            .write_to(&mut large_jpeg, ImageFormat::Jpeg)
+            .unwrap();
+        let preview_bytes = build_synthetic_dng(24, 16, 6, Some(large_jpeg.get_ref()));
+        let preview_file = TempDng::new("dims-preview", &preview_bytes);
+        assert_eq!(
+            read_dims(preview_file.0.to_str().unwrap()).unwrap(),
+            (1200, 800)
+        );
+    }
+
+    #[test]
+    fn prepare_display_concurrent_same_path_returns_same_result() {
+        let bytes = build_synthetic_dng(24, 16, 6, None);
+        let file = TempDng::new("concurrent", &bytes);
+        let path_a = file.0.to_str().unwrap().to_string();
+        let path_b = path_a.clone();
+        let t1 = std::thread::spawn(move || prepare_display(&path_a));
+        let t2 = std::thread::spawn(move || prepare_display(&path_b));
+        let r1 = t1.join().unwrap().unwrap();
+        let r2 = t2.join().unwrap().unwrap();
+        assert_eq!(r1, r2);
+        assert_eq!((r1.width, r1.height), (16, 24));
+    }
+
+    #[test]
     fn malformed_dng_returns_err_without_panic() {
         for (label, bytes) in [
             ("empty", &[][..]),
@@ -733,6 +1043,7 @@ mod tests {
             let file = TempDng::new(label, bytes);
             assert!(decode_for_convert(file.0.to_str().unwrap()).is_err());
             assert!(prepare_display(file.0.to_str().unwrap()).is_err());
+            assert!(read_dims(file.0.to_str().unwrap()).is_err());
         }
         let truncated = TempDng::new("truncated", &build_synthetic_dng(24, 16, 1, None)[..64]);
         assert!(decode_for_convert(truncated.0.to_str().unwrap()).is_err());

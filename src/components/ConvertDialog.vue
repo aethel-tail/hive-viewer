@@ -315,32 +315,38 @@ async function doConvert() {
       sharedDir = customDirPath;
     }
 
-    // 顺序转换，单张失败不中断整批
-    for (const item of list) {
-      try {
-        const dir = outMode === "original" ? item.path.replace(/[\\/][^\\/]*$/, "") : sharedDir;
-        const saved = await invoke<string>("convert_image", {
-          path: item.path,
-          options: opts,
-          outputDir: dir,
-        });
-        ok += 1;
-        lastSaved = saved;
-      } catch (e) {
-        failures.push({ name: item.name, msg: String(e) });
-      } finally {
-        done += 1;
-        if (runId === store.convertRunId) {
-          progress.value = { done, total: runTotal };
-        } else {
-          // 已被新批次取代：进度改走常驻状态条，不再写面板
-          store.convertNotice = {
-            text: t("convert.pendingBatch", { done, total: runTotal }),
-            tone: "info",
-          };
+    // AVIF（ravif）内部已多线程；其余格式最多 3 路并发，单张失败不中断整批
+    const concurrency = opts.format === "avif" ? 1 : Math.min(3, runTotal);
+    let next = 0;
+    const worker = async () => {
+      while (next < runTotal) {
+        const item = list[next++];
+        try {
+          const dir = outMode === "original" ? item.path.replace(/[\\/][^\\/]*$/, "") : sharedDir;
+          const saved = await invoke<string>("convert_image", {
+            path: item.path,
+            options: opts,
+            outputDir: dir,
+          });
+          ok += 1;
+          lastSaved = saved;
+        } catch (e) {
+          failures.push({ name: item.name, msg: String(e) });
+        } finally {
+          done += 1;
+          if (runId === store.convertRunId) {
+            progress.value = { done, total: runTotal };
+          } else {
+            // 已被新批次取代：进度改走常驻状态条，不再写面板
+            store.convertNotice = {
+              text: t("convert.pendingBatch", { done, total: runTotal }),
+              tone: "info",
+            };
+          }
         }
       }
-    }
+    };
+    await Promise.all(Array.from({ length: concurrency }, worker));
 
     // 被取代的旧批跑完：汇总（含最多 5 条失败明细）留在状态条上，
     // 不写 savedPath / batchSummary / errorMsg，也不弹 toast / 关对话框。

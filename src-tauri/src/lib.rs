@@ -56,13 +56,15 @@ fn collect_images(dir: &Path) -> Vec<ImageFile> {
         .map(|entries| {
             entries
                 .filter_map(|e| e.ok())
-                .filter(|e| has_image_extension(&e.path()))
-                .map(|e| {
-                    let path = e.path();
-                    ImageFile {
-                        name: e.file_name().to_string_lossy().to_string(),
-                        path: path.to_string_lossy().to_string(),
+                .filter_map(|e| {
+                    let file_name = e.file_name();
+                    if !has_image_extension(Path::new(&file_name)) {
+                        return None;
                     }
+                    Some(ImageFile {
+                        name: file_name.to_string_lossy().into_owned(),
+                        path: e.path().to_string_lossy().into_owned(),
+                    })
                 })
                 .collect()
         })
@@ -127,10 +129,11 @@ fn trim_leading_zeros(digits: &[u8]) -> &[u8] {
 #[cfg(test)]
 mod tests {
     use super::{
-        avif_container_orientation, avif_exif_orientation, convert_request, decode_image,
-        has_image_extension, image_dims, is_convert_invocation, is_owned_convert_list,
-        merge_convert_patch, natural_cmp, process_image, read_convert_list, read_orientation,
-        sanitize_language, sanitize_theme, theme_background, ConvertOptions,
+        avif_container_orientation, avif_exif_orientation, convert_request,
+        create_fresh_output_file, decode_image, has_image_extension, image_dims,
+        is_convert_invocation, is_owned_convert_list, merge_convert_patch, natural_cmp,
+        process_image, read_convert_list, read_orientation, sanitize_language, sanitize_theme,
+        theme_background, ConvertOptions,
     };
     use image::{DynamicImage, ImageFormat};
     use std::cmp::Ordering;
@@ -597,6 +600,49 @@ mod tests {
         assert_eq!(sanitize_language(Some("fr")), "zh-CN");
         assert_eq!(sanitize_language(None), "zh-CN");
     }
+
+    #[test]
+    fn create_fresh_output_file_reserves_distinct_paths_concurrently() {
+        struct TempDir(PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let seq = UNIQUE.fetch_add(1, AtomicOrdering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("hive-fresh-out-{}-{}", std::process::id(), seq));
+        std::fs::create_dir_all(&dir).unwrap();
+        let _guard = TempDir(dir.clone());
+        let dir_str = dir.to_string_lossy().to_string();
+
+        const WORKERS: usize = 8;
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(WORKERS));
+        let handles: Vec<_> = (0..WORKERS)
+            .map(|_| {
+                let barrier = barrier.clone();
+                let dir_str = dir_str.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    let (path, mut file) =
+                        create_fresh_output_file(&dir_str, "photo", "hive_", "webp").unwrap();
+                    use std::io::Write;
+                    file.write_all(b"x").unwrap();
+                    path
+                })
+            })
+            .collect();
+
+        let paths: std::collections::HashSet<_> =
+            handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert_eq!(paths.len(), WORKERS, "concurrent reservations must be unique");
+        assert!(paths.iter().all(|p| p.parent() == Some(dir.as_path()) && p.exists()));
+        assert!(paths.contains(&dir.join("hive_photo.webp")));
+
+        // 非 AlreadyExists 错误（如目录不存在）应立即返回 Err
+        let missing = dir.join("missing").to_string_lossy().to_string();
+        assert!(create_fresh_output_file(&missing, "photo", "hive_", "webp").is_err());
+    }
 }
 
 #[tauri::command]
@@ -710,12 +756,10 @@ fn read_exif(path: String) -> Result<HashMap<String, String>, String> {
 async fn image_dims(path: String) -> Result<(u32, u32), String> {
     tauri::async_runtime::spawn_blocking(move || {
         if jxr::is_jxr(Path::new(&path)) {
-            let display = jxr::prepare_display(&path)?;
-            return Ok((display.width, display.height));
+            return jxr::read_dims(&path);
         }
         if dng::is_dng(Path::new(&path)) {
-            let display = dng::prepare_display(&path)?;
-            return Ok((display.width, display.height));
+            return dng::read_dims(&path);
         }
         let (w, h) = image::ImageReader::open(&path)
             .map_err(|e| format!("打开图片失败: {}", e))?
@@ -1017,33 +1061,60 @@ fn process_image(path: &str, o: &ConvertOptions) -> Result<DynamicImage, String>
     apply_resize(img, o)
 }
 
-fn encode_image(img: DynamicImage, o: &ConvertOptions, out: &PathBuf) -> Result<(), String> {
+fn encode_image(img: DynamicImage, o: &ConvertOptions, mut file: fs::File) -> Result<(), String> {
     let q = o.quality.unwrap_or(80).clamp(1, 100);
     if o.format == "webp" {
         let enc =
             webp::Encoder::from_image(&img).map_err(|e| format!("webp 编码器创建失败: {}", e))?;
         let mem = if o.lossless { enc.encode_lossless() } else { enc.encode(q as f32) };
-        return fs::write(out, &*mem).map_err(|e| format!("写入失败: {}", e));
+        file.write_all(&mem).map_err(|e| format!("写入失败: {}", e))?;
+        return file.flush().map_err(|e| format!("写入失败: {}", e));
     }
-    let mut file = fs::File::create(out).map_err(|e| format!("创建文件失败: {}", e))?;
-    if o.format == "jpg" {
-        // image 的 JPEG 编码器会产生大量小写入；直接写 File 在 Windows 上会被系统调用拖慢。
-        let mut writer = BufWriter::new(file);
-        DynamicImage::ImageRgb8(img.into_rgb8())
-            .write_with_encoder(image::codecs::jpeg::JpegEncoder::new_with_quality(&mut writer, q))
-            .map_err(|e| format!("编码失败: {}", e))?;
-        return writer.flush().map_err(|e| format!("写入失败: {}", e));
+    if !matches!(o.format.as_str(), "jpg" | "png" | "bmp" | "avif") {
+        return Err(format!("未知格式: {}", o.format));
     }
+    // 图像编码器会产生大量小写入；统一套 BufWriter 规避 Windows 系统调用开销。
+    let mut writer = BufWriter::new(file);
     let result = match o.format.as_str() {
-        "png" => img.write_with_encoder(image::codecs::png::PngEncoder::new(file)),
+        "jpg" => DynamicImage::ImageRgb8(img.into_rgb8()).write_with_encoder(
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut writer, q),
+        ),
+        "png" => img.write_with_encoder(image::codecs::png::PngEncoder::new(&mut writer)),
         "bmp" => DynamicImage::ImageRgb8(img.into_rgb8())
-            .write_with_encoder(image::codecs::bmp::BmpEncoder::new(&mut file)),
+            .write_with_encoder(image::codecs::bmp::BmpEncoder::new(&mut writer)),
         // speed 6：质量/速度折中；ravif 无真无损，AVIF 故不提供无损选项
-        "avif" => DynamicImage::ImageRgba8(img.into_rgba8())
-            .write_with_encoder(image::codecs::avif::AvifEncoder::new_with_speed_quality(file, 6, q)),
-        other => return Err(format!("未知格式: {}", other)),
+        "avif" => DynamicImage::ImageRgba8(img.into_rgba8()).write_with_encoder(
+            image::codecs::avif::AvifEncoder::new_with_speed_quality(&mut writer, 6, q),
+        ),
+        _ => unreachable!(),
     };
-    result.map_err(|e| format!("编码失败: {}", e))
+    result.map_err(|e| format!("编码失败: {}", e))?;
+    writer.flush().map_err(|e| format!("写入失败: {}", e))
+}
+
+/// 原子预留不覆盖已有文件的输出路径：hive_name.ext 冲突时 → hive_name_1.ext …
+/// 用 create_new 消除并发转换时的 exists() → create() TOCTOU 竞态。
+fn create_fresh_output_file(
+    dir: &str,
+    stem: &str,
+    prefix: &str,
+    ext: &str,
+) -> Result<(PathBuf, fs::File), String> {
+    let base = PathBuf::from(dir);
+    let first = base.join(format!("{}{}.{}", prefix, stem, ext));
+    for i in 0..1000u32 {
+        let p = if i == 0 {
+            first.clone()
+        } else {
+            base.join(format!("{}{}_{}.{}", prefix, stem, i, ext))
+        };
+        match fs::OpenOptions::new().write(true).create_new(true).open(&p) {
+            Ok(file) => return Ok((p, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("创建文件失败: {}", e)),
+        }
+    }
+    Err(format!("创建文件失败: 输出路径冲突过多 ({})", first.display()))
 }
 
 /// 不覆盖已有文件：hive_name.ext 冲突时 → hive_name_1.ext …
@@ -1145,13 +1216,20 @@ async fn prepare_jxr(path: String) -> Result<jxr::JxrDisplay, String> {
 async fn convert_image(path: String, options: ConvertOptions, output_dir: String) -> Result<String, String> {
     // 解码/编码是纯 CPU 重活 → blocking 线程池，不占 async worker
     tauri::async_runtime::spawn_blocking(move || {
+        if !matches!(options.format.as_str(), "webp" | "jpg" | "png" | "bmp" | "avif") {
+            return Err(format!("未知格式: {}", options.format));
+        }
         let img = process_image(&path, &options)?;
         let stem = PathBuf::from(&path)
             .file_stem()
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_else(|| "image".to_string());
-        let out = fresh_output_path(&output_dir, &stem, &options.prefix, &options.format);
-        encode_image(img, &options, &out)?;
+        let (out, file) =
+            create_fresh_output_file(&output_dir, &stem, &options.prefix, &options.format)?;
+        if let Err(err) = encode_image(img, &options, file) {
+            let _ = trash::delete(&out);
+            return Err(err);
+        }
         Ok(out.to_string_lossy().to_string())
     })
     .await
@@ -1174,17 +1252,21 @@ static PROXY: Mutex<Vec<ProxyEntry>> = Mutex::new(Vec::new());
 const PROXY_LIMIT: usize = 4;
 
 fn get_proxy(path: &str) -> Result<(u32, u32, u32, Arc<DynamicImage>), String> {
-    let mut guard = PROXY.lock().map_err(|_| "预览缓存锁失败".to_string())?;
-    if let Some(i) = guard.iter().position(|p| p.path == path) {
-        let entry = guard.remove(i);
-        let res = (entry.src_w, entry.src_h, entry.orientation, entry.img.clone());
-        guard.insert(0, entry);
-        return Ok(res);
+    {
+        let mut guard = PROXY.lock().map_err(|_| "预览缓存锁失败".to_string())?;
+        if let Some(i) = guard.iter().position(|p| p.path == path) {
+            let entry = guard.remove(i);
+            let res = (entry.src_w, entry.src_h, entry.orientation, entry.img.clone());
+            guard.insert(0, entry);
+            return Ok(res);
+        }
     }
     let (img, apply_exif) = decode_for_processing(path)?;
     let (src_w, src_h) = (img.width(), img.height());
     let orientation = if apply_exif { read_orientation(path) } else { 1 };
     let proxy = Arc::new(img.resize(1200, 1200, FilterType::Triangle));
+    let mut guard = PROXY.lock().map_err(|_| "预览缓存锁失败".to_string())?;
+    guard.retain(|p| p.path != path);
     guard.insert(
         0,
         ProxyEntry {

@@ -103,3 +103,7 @@ opt-level = 3
 # DNG 去马赛克 / RAW develop 热点
 [profile.release.package.rawler]
 opt-level = 3
+
+# HQ 16bit 重采样热点
+[profile.release.package.fast_image_resize]
+opt-level = 3

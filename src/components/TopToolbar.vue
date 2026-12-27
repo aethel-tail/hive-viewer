@@ -345,7 +345,6 @@ const emit = defineEmits<{
   border: 1px solid var(--border-alpha);
   border-radius: var(--radius-sm);
   isolation: isolate;
-  backdrop-filter: blur(8px);
 }
 
 /* hover 底色用覆盖层 opacity 过渡（只走合成器），不动 background */

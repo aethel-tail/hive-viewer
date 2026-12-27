@@ -81,6 +81,7 @@ export function hqDownscale(
   targetW: number,
   targetH: number,
   algorithm: ResamplingAlgorithm = "lanczos",
+  opts?: { target?: HTMLCanvasElement; isStale?: () => boolean },
 ): Promise<HTMLCanvasElement | null> {
   const sw = img.naturalWidth;
   const sh = img.naturalHeight;
@@ -92,7 +93,7 @@ export function hqDownscale(
   if ((tw === sw && th === sh) || tw * th > HQ_MAX_PIXELS) {
     return Promise.resolve(null);
   }
-  return serialize(() => build(img, sw, sh, tw, th, algorithm));
+  return serialize(() => build(img, sw, sh, tw, th, algorithm, opts));
 }
 
 function stepCanvas(src: CanvasImageSource, dw: number, dh: number): HTMLCanvasElement | null {
@@ -121,7 +122,11 @@ async function build(
   tw: number,
   th: number,
   algorithm: ResamplingAlgorithm,
+  opts?: { target?: HTMLCanvasElement; isStale?: () => boolean },
 ): Promise<HTMLCanvasElement | null> {
+  if (opts?.isStale?.()) {
+    return null;
+  }
   let src: CanvasImageSource = img;
   let cw = sw;
   let ch = sh;
@@ -136,6 +141,9 @@ async function build(
       }
       const next = stepCanvas(src, nw, nh);
       if (!next) {
+        if (stepped) {
+          releaseCanvas(stepped);
+        }
         return null;
       }
       if (src instanceof HTMLCanvasElement) {
@@ -146,25 +154,46 @@ async function build(
       ch = nh;
       stepped = next;
       await yieldToPaint();
+      if (opts?.isStale?.()) {
+        releaseCanvas(stepped);
+        return null;
+      }
     }
   }
 
-  const out = document.createElement("canvas");
-  out.width = tw;
-  out.height = th;
-  const ctx = out.getContext("2d");
-  if (!ctx) {
+  if (opts?.isStale?.()) {
+    if (stepped) {
+      releaseCanvas(stepped);
+    }
     return null;
   }
-  ctx.imageSmoothingEnabled = algorithm !== "nearest";
-  ctx.imageSmoothingQuality = "high";
 
   const gl = getGlPipe();
   // 未分步时先把 <img> 物化成 1:1 2D canvas（烘焙 EXIF 方向）再进 WebGL；
   // 无 GL 或失败时退回原生 drawImage（同样支持放大/缩小，画质由浏览器兜底）。
   const glSrc = gl && !stepped ? stepCanvas(img, sw, sh) : null;
   const texSrc = stepped ?? glSrc;
-  if (gl && texSrc && resampleInto(gl, texSrc, tw, th, algorithm)) {
+  const glOk = !!(gl && texSrc && resampleInto(gl, texSrc, tw, th, algorithm));
+
+  const out = opts?.target ?? document.createElement("canvas");
+  const ctx = out.getContext("2d");
+  if (!ctx) {
+    if (glOk && gl) {
+      releaseCanvas(gl.canvas);
+    }
+    if (glSrc) {
+      releaseCanvas(glSrc);
+    }
+    if (stepped) {
+      releaseCanvas(stepped);
+    }
+    return null;
+  }
+  out.width = tw;
+  out.height = th;
+  ctx.imageSmoothingEnabled = algorithm !== "nearest";
+  ctx.imageSmoothingQuality = "high";
+  if (glOk && gl) {
     ctx.drawImage(gl.canvas, 0, 0, tw, th);
     releaseCanvas(gl.canvas); // 结果已拷出：释放共享 GL 画布的尺寸占用（下次用前重设）
   } else {
@@ -186,6 +215,7 @@ interface GlPipe {
   texture: WebGLTexture;
   buffer: WebGLBuffer;
   aPos: number;
+  uSrc: WebGLUniformLocation | null;
   uSrcSize: WebGLUniformLocation | null;
   uRatio: WebGLUniformLocation | null;
   uOutSize: WebGLUniformLocation | null;
@@ -253,6 +283,7 @@ function getGlPipe(): GlPipe | null {
     texture,
     buffer,
     aPos: 0,
+    uSrc: gl.getUniformLocation(program, "u_src"),
     uSrcSize: gl.getUniformLocation(program, "u_src_size"),
     uRatio: gl.getUniformLocation(program, "u_ratio"),
     uOutSize: gl.getUniformLocation(program, "u_out_size"),
@@ -300,7 +331,7 @@ function resampleInto(
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
     gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, src);
-    gl.uniform1i(gl.getUniformLocation(p.program, "u_src"), 0);
+    gl.uniform1i(p.uSrc, 0);
     gl.uniform2f(p.uSrcSize, sw, sh);
     gl.uniform2f(p.uRatio, sw / tw, sh / th);
     gl.uniform2f(p.uOutSize, tw, th);

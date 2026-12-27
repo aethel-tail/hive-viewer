@@ -1,4 +1,4 @@
-import { ref, reactive, computed, watch, nextTick } from "vue";
+import { ref, shallowRef, reactive, computed, watch, nextTick } from "vue";
 import { defineStore } from "pinia";
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import { LazyStore } from "@tauri-apps/plugin-store";
@@ -133,7 +133,7 @@ export function setSettingsReadOnly() {
 }
 
 export const useViewerStore = defineStore("viewer", () => {
-  const files = ref<ImageFile[]>([]);
+  const files = shallowRef<ImageFile[]>([]);
   const currentIndex = ref(0);
   const dataUri = ref("");
   const dataUri2 = ref(""); // 双页第二图；单页/封面/横图独占时为空
@@ -143,28 +143,49 @@ export const useViewerStore = defineStore("viewer", () => {
   // 当前显示组：双页时为 [head] 或 [head, head+1]（逻辑顺序，方向由组件决定）；单页为 [currentIndex]
   const groupIndices = ref<number[]>([]);
 
-  // 缓存：图片 dataURI 与原始尺寸（按路径）。仅前端内存，不持久化。
-  // 超过上限按最近最少使用淘汰，防止超大目录无限占用内存。
-  const CACHE_LIMIT = 500;
-  const uriCache = reactive<Record<string, string>>({});
+  // 缓存：图片 URL（O(1) Map LRU，按路径）与原始尺寸（reactive，不随 uriCache 淘汰，
+  // 仅在切换目录/批次时整表清空，避免千图目录双页倒翻重复探测）。
+  const URI_CACHE_LIMIT = 500;
+  const uriCache = new Map<string, string>();
   const sizeCache = reactive<Record<string, Size>>({});
-  const cacheOrder: string[] = [];
 
-  function touchCache(path: string) {
-    const i = cacheOrder.indexOf(path);
-    if (i !== -1) {
-      cacheOrder.splice(i, 1);
+  function getUriCache(path: string): string | undefined {
+    const uri = uriCache.get(path);
+    if (uri !== undefined) {
+      uriCache.delete(path);
+      uriCache.set(path, uri);
     }
-    cacheOrder.push(path);
-    while (cacheOrder.length > CACHE_LIMIT) {
-      const old = cacheOrder.shift()!;
-      delete uriCache[old];
-      delete sizeCache[old];
+    return uri;
+  }
+
+  function setUriCache(path: string, uri: string) {
+    if (uriCache.has(path)) {
+      uriCache.delete(path);
+    }
+    uriCache.set(path, uri);
+    while (uriCache.size > URI_CACHE_LIMIT) {
+      const oldest = uriCache.keys().next().value;
+      if (oldest !== undefined) {
+        uriCache.delete(oldest);
+      } else {
+        break;
+      }
     }
   }
 
-  // 异步竞态守卫：连续翻页时只让最新一次 load 提交状态
+  // 异步竞态守卫：连续翻页时只让最新一次 load 提交状态；
+  // cacheGen 在 clearCaches 时递增，防止旧目录的预解码/探测任务回写新状态。
   let loadSeq = 0;
+  let cacheGen = 0;
+
+  // 后台像素预解码（仅普通格式）：限制并发与驻留数量，避免抢占当前帧解码与大图内存膨胀。
+  const WARM_DECODE_CONCURRENCY = 2;
+  const WARM_DECODE_MAX_KEEP = 2;
+  const WARM_DECODE_DELAY_MS = 100;
+  const warmDecoded = new Map<string, HTMLImageElement>();
+  const warmInflight = new Set<string>();
+  const warmQueue: { path: string; uri: string; seq: number; gen: number }[] = [];
+  let warmActive = 0;
 
   // 幻灯片计时与随机顺序状态
   let timer: number | null = null;
@@ -348,18 +369,16 @@ export const useViewerStore = defineStore("viewer", () => {
       const res = await invoke<PreparedDisplayResult>(prepareCommand, { path });
       const uri = convertFileSrc(res.path);
       const size = { w: res.width, h: res.height };
-      uriCache[path] = uri;
+      setUriCache(path, uri);
       sizeCache[path] = size;
-      touchCache(path);
       return { uri, size };
     }
-    let uri = uriCache[path];
+    let uri = getUriCache(path);
     if (!uri) {
       uri = convertFileSrc(path);
-      uriCache[path] = uri;
+      setUriCache(path, uri);
     }
     const size = await measure(uri, path);
-    touchCache(path);
     return { uri, size };
   }
 
@@ -436,8 +455,86 @@ export const useViewerStore = defineStore("viewer", () => {
     }
   }
 
+  function drainWarmQueue() {
+    while (warmActive < WARM_DECODE_CONCURRENCY && warmQueue.length > 0) {
+      const item = warmQueue.shift()!;
+      if (
+        item.gen !== cacheGen ||
+        item.seq !== loadSeq ||
+        warmDecoded.has(item.path) ||
+        warmInflight.has(item.path)
+      ) {
+        continue;
+      }
+      warmActive++;
+      warmInflight.add(item.path);
+      const img = new Image();
+      img.crossOrigin = "anonymous";
+      img.decoding = "async";
+      img.src = item.uri;
+      img
+        .decode()
+        .then(() => {
+          if (item.gen !== cacheGen) {
+            return;
+          }
+          if (warmDecoded.has(item.path)) {
+            warmDecoded.delete(item.path);
+          }
+          warmDecoded.set(item.path, img);
+          while (warmDecoded.size > WARM_DECODE_MAX_KEEP) {
+            const oldest = warmDecoded.keys().next().value;
+            if (oldest !== undefined) {
+              warmDecoded.delete(oldest);
+            } else {
+              break;
+            }
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          warmInflight.delete(item.path);
+          warmActive--;
+          drainWarmQueue();
+        });
+    }
+  }
+
   function warm(path: string) {
-    fetchAndMeasure(path).catch(() => {});
+    const seq = loadSeq;
+    const gen = cacheGen;
+    fetchAndMeasure(path)
+      .then(({ uri }) => {
+        if (isDngPath(path) || isJxrPath(path)) {
+          return;
+        }
+        if (gen !== cacheGen || seq !== loadSeq) {
+          return;
+        }
+        const cached = warmDecoded.get(path);
+        if (cached) {
+          warmDecoded.delete(path);
+          warmDecoded.set(path, cached);
+          return;
+        }
+        if (warmInflight.has(path)) {
+          return;
+        }
+        window.setTimeout(() => {
+          if (
+            gen !== cacheGen ||
+            seq !== loadSeq ||
+            warmDecoded.has(path) ||
+            warmInflight.has(path) ||
+            warmQueue.some((item) => item.path === path)
+          ) {
+            return;
+          }
+          warmQueue.push({ path, uri, seq, gen });
+          drainWarmQueue();
+        }, WARM_DECODE_DELAY_MS);
+      })
+      .catch(() => {});
   }
 
   async function openFile() {
@@ -525,13 +622,27 @@ export const useViewerStore = defineStore("viewer", () => {
   }
 
   function clearCaches() {
-    for (const k of Object.keys(uriCache)) {
-      delete uriCache[k];
-    }
+    cacheGen++;
+    uriCache.clear();
     for (const k of Object.keys(sizeCache)) {
       delete sizeCache[k];
     }
-    cacheOrder.length = 0;
+    warmDecoded.clear();
+    warmQueue.length = 0;
+  }
+
+  function evictCachePaths(paths: string[]) {
+    const removed = new Set(paths);
+    for (const path of removed) {
+      uriCache.delete(path);
+      delete sizeCache[path];
+      warmDecoded.delete(path);
+    }
+    for (let i = warmQueue.length - 1; i >= 0; i--) {
+      if (removed.has(warmQueue[i].path)) {
+        warmQueue.splice(i, 1);
+      }
+    }
   }
 
   // 单页翻页：越界时按 endReachAction 决定回绕/停留/询问；返回 null = 不翻页
@@ -605,47 +716,96 @@ export const useViewerStore = defineStore("viewer", () => {
     return true;
   }
 
-  // 双页按「组」后退：从 0 起贪心推算“包含 head-1 的组”的组首。
-  // 仅依赖已缓存尺寸；缺失尺寸的目标图会现测（goPrev 路径上多为已访问页，命中率高）。
-  // 返回是否发生了翻页（false = 到最前被 endReachAction 拦截）。
-  async function goPrevDual(): Promise<boolean> {
-    const len = files.value.length;
-    const head = currentIndex.value;
-    if (head === 0) {
-      // 到最前：按 endReachAction 决定是否回到最末组；从 0 推算至末尾取末组组首
-      if (!(await boundaryDecision("prev"))) {
-        return false;
+  // 轻量读取尺寸：优先命中 sizeCache，否则只调 image_dims（避免为未访问页污染 uriCache，
+  // 并为后续 DNG/JXR 轻量 read_dims 做准备）；失败时回退到 fetchAndMeasure。
+  async function measureSize(path: string): Promise<Size> {
+    const cached = sizeCache[path];
+    if (cached) {
+      return cached;
+    }
+    const gen = cacheGen;
+    try {
+      const [w, h] = await invoke<[number, number]>("image_dims", { path });
+      const s = { w, h };
+      if (gen === cacheGen) {
+        sizeCache[path] = s;
       }
-      let h = 0;
-      let lastHead = 0;
-      while (h < len) {
-        lastHead = h;
-        const s =
-          sizeCache[files.value[h].path] ?? (await fetchAndMeasure(files.value[h].path)).size;
-        if (isLandscape(s) || h + 1 >= len) {
-          h += 1;
-        } else {
-          const s2 =
-            sizeCache[files.value[h + 1].path] ??
-            (await fetchAndMeasure(files.value[h + 1].path)).size;
-          h += isLandscape(s2) ? 1 : 2;
-        }
+      return s;
+    } catch {
+      if (gen !== cacheGen) {
+        return { w: 0, h: 0 };
       }
-      await loadGroup(lastHead);
+      return (await fetchAndMeasure(path)).size;
+    }
+  }
+
+  const MEASURE_CONCURRENCY = 4;
+
+  // 有界并发补齐 [0, endExclusive) 缺失的尺寸；无缺失直接返回 true，竞态过期返回 false。
+  async function ensureSizes(
+    endExclusive: number,
+    seq: number,
+    fileList: ImageFile[],
+  ): Promise<boolean> {
+    const missing: string[] = [];
+    for (let i = 0; i < endExclusive; i++) {
+      const p = fileList[i].path;
+      if (!sizeCache[p]) {
+        missing.push(p);
+      }
+    }
+    if (missing.length === 0) {
       return true;
     }
-    // 一般后退：从 0 推算，找到「组首 < head」的最大组首
+    let next = 0;
+    const workers = Math.min(MEASURE_CONCURRENCY, missing.length);
+    await Promise.all(
+      Array.from({ length: workers }, async () => {
+        while (next < missing.length) {
+          if (seq !== loadSeq || files.value !== fileList) {
+            return;
+          }
+          const path = missing[next++];
+          await measureSize(path);
+        }
+      }),
+    );
+    return seq === loadSeq && files.value === fileList;
+  }
+
+  // 双页按「组」后退：从 0 起贪心推算“包含目标前一张的组”的组首（到最前回绕时取末组）。
+  // 缺失尺寸先经 ensureSizes 以有界并发补齐；返回是否发生了翻页（false = 策略拦截或已过期）。
+  async function goPrevDual(): Promise<boolean> {
+    if (files.value.length === 0) {
+      return false;
+    }
+    const head = currentIndex.value;
+    if (head === 0 && !(await boundaryDecision("prev"))) {
+      return false;
+    }
+    const fileList = files.value;
+    const len = fileList.length;
+    if (len === 0) {
+      return false;
+    }
+    const target = head === 0 ? len : Math.min(head, len);
+    const seq = ++loadSeq;
+    if (
+      !(await ensureSizes(target, seq, fileList)) ||
+      seq !== loadSeq ||
+      files.value !== fileList
+    ) {
+      return false;
+    }
     let h = 0;
     let prevHead = 0;
-    while (h < head) {
+    while (h < target) {
       prevHead = h;
-      const s = sizeCache[files.value[h].path] ?? (await fetchAndMeasure(files.value[h].path)).size;
-      if (isLandscape(s) || h + 1 >= len) {
+      const s = sizeCache[fileList[h].path];
+      if (isLandscape(s) || h + 1 >= target) {
         h += 1;
       } else {
-        const s2 =
-          sizeCache[files.value[h + 1].path] ??
-          (await fetchAndMeasure(files.value[h + 1].path)).size;
+        const s2 = sizeCache[fileList[h + 1].path];
         h += isLandscape(s2) ? 1 : 2;
       }
     }
@@ -855,10 +1015,11 @@ export const useViewerStore = defineStore("viewer", () => {
       }
       const head = Math.min(...idxs);
       files.value = files.value.filter((_, i) => !idxs.includes(i));
-      clearCaches();
+      evictCachePaths(paths);
       showToast(t("delete.done"));
       if (files.value.length === 0) {
         // 目录删空 → 回到占位页
+        loadSeq++;
         currentIndex.value = 0;
         groupIndices.value = [];
         dataUri.value = "";

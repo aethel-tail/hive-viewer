@@ -5,13 +5,13 @@
 //! - 转换与预览通过 `decode_jxr` 使用全分辨率解码：HDR 经 Direct2D 标准 HDR→SDR 效果链输出 8bit，
 //!   WIC Orientation 元数据存在时只校正一次。
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::hash::{Hash, Hasher};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, LazyLock, Mutex, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use image::codecs::png::PngEncoder;
@@ -61,6 +61,47 @@ struct CacheEntry {
 }
 
 static DISPLAY_CACHE: Mutex<VecDeque<CacheEntry>> = Mutex::new(VecDeque::new());
+static INFLIGHT_LOCKS: LazyLock<Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+static HALF_TO_PQ16_LUT: LazyLock<Box<[u16; 65536]>> = LazyLock::new(|| {
+    let mut lut = vec![0u16; 65536];
+    for (bits, slot) in lut.iter_mut().enumerate() {
+        *slot = linear_scrgb_to_pq_u16(half_to_f32(bits as u16));
+    }
+    lut.into_boxed_slice().try_into().expect("65536 elements")
+});
+
+static HALF_TO_SRGB8_LUT: LazyLock<Box<[u8; 65536]>> = LazyLock::new(|| {
+    let mut lut = vec![0u8; 65536];
+    for (bits, slot) in lut.iter_mut().enumerate() {
+        *slot = linear_to_srgb_u8(half_to_f32(bits as u16));
+    }
+    lut.into_boxed_slice().try_into().expect("65536 elements")
+});
+
+fn acquire_path_lock(path: &Path) -> Arc<Mutex<()>> {
+    let mut map = INFLIGHT_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    map.retain(|_, v| v.strong_count() > 0);
+    if let Some(lock) = map.get(path).and_then(Weak::upgrade) {
+        return lock;
+    }
+    let lock = Arc::new(Mutex::new(()));
+    map.insert(path.to_path_buf(), Arc::downgrade(&lock));
+    lock
+}
+
+fn lookup_display_cache(stamp: &SourceStamp) -> Option<JxrDisplay> {
+    let mut cache = DISPLAY_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let idx = cache.iter().position(|e| e.stamp == *stamp)?;
+    let entry = cache.remove(idx).expect("index checked");
+    if Path::new(&entry.display.path).is_file() {
+        let display = entry.display.clone();
+        cache.push_front(entry);
+        return Some(display);
+    }
+    None
+}
 
 pub fn is_jxr(path: &Path) -> bool {
     path.extension()
@@ -164,6 +205,10 @@ pub(crate) fn linear_to_srgb_u8(v: f32) -> u8 {
     (s * 255.0).round() as u8
 }
 
+pub(crate) fn half_to_srgb_u8(bits: u16) -> u8 {
+    HALF_TO_SRGB8_LUT[bits as usize]
+}
+
 /// scRGB（BT.709 线性，1.0 = 80 nits）经 ST2084 PQ 编码为 16bit 样本。
 fn linear_scrgb_to_pq_u16(v: f32) -> u16 {
     if !v.is_finite() || v <= 0.0 {
@@ -201,13 +246,17 @@ fn half_straight_rgba_to_pq16(raw: &[u8], width: u32, height: u32) -> Result<Rgb
     let mut out = Vec::new();
     out.try_reserve_exact(pixel_count.saturating_mul(4))
         .map_err(|_| "分配 JXR PQ16 像素缓冲失败".to_string())?;
+    let pq_lut = &*HALF_TO_PQ16_LUT;
     for px in raw.chunks_exact(8) {
-        let half = |i: usize| half_to_f32(u16::from_le_bytes([px[i], px[i + 1]]));
+        let r = u16::from_le_bytes([px[0], px[1]]);
+        let g = u16::from_le_bytes([px[2], px[3]]);
+        let b = u16::from_le_bytes([px[4], px[5]]);
+        let a = half_to_f32(u16::from_le_bytes([px[6], px[7]]));
         out.extend_from_slice(&[
-            linear_scrgb_to_pq_u16(half(0)),
-            linear_scrgb_to_pq_u16(half(2)),
-            linear_scrgb_to_pq_u16(half(4)),
-            alpha_to_u16(half(6)),
+            pq_lut[r as usize],
+            pq_lut[g as usize],
+            pq_lut[b as usize],
+            alpha_to_u16(a),
         ]);
     }
     Rgba16Image::from_raw(width, height, out).ok_or_else(|| "JXR PQ16 图像尺寸不符".to_string())
@@ -476,16 +525,14 @@ where
     F: FnOnce(&str) -> Result<(u32, u32, Vec<u8>), String>,
 {
     let stamp = source_stamp(Path::new(path))?;
-    if let Ok(mut cache) = DISPLAY_CACHE.lock() {
-        if let Some(idx) = cache.iter().position(|e| e.stamp == stamp) {
-            if let Some(entry) = cache.remove(idx) {
-                let display = entry.display.clone();
-                cache.push_front(entry);
-                if Path::new(&display.path).is_file() {
-                    return Ok(display);
-                }
-            }
-        }
+    if let Some(display) = lookup_display_cache(&stamp) {
+        return Ok(display);
+    }
+
+    let path_lock = acquire_path_lock(&stamp.path);
+    let _inflight = path_lock.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(display) = lookup_display_cache(&stamp) {
+        return Ok(display);
     }
 
     let (width, height, bytes) = encode(path)?;
@@ -503,6 +550,23 @@ where
         cache.truncate(CACHE_LIMIT);
     }
     Ok(display)
+}
+
+/// 只读 WIC 帧头与方向元数据获取 JXR 显示尺寸，不解码像素、不写缓存文件。
+pub fn read_dims(path: &str) -> Result<(u32, u32), String> {
+    let p = Path::new(path);
+    let stamp = source_stamp(p)?;
+    if let Some(display) = lookup_display_cache(&stamp) {
+        return Ok((display.width, display.height));
+    }
+    with_wic_frame(p, |_, frame, width, height, _| {
+        let orientation = wic_orientation(frame);
+        Ok(if matches!(orientation, 5..=8) {
+            (height, width)
+        } else {
+            (width, height)
+        })
+    })
 }
 
 #[cfg(test)]
@@ -673,6 +737,65 @@ mod tests {
                 .0,
             [10, 200, 30, 64]
         );
+    }
+
+    #[test]
+    fn half_luts_match_scalar_functions_for_all_u16_values() {
+        let pq_lut = &*HALF_TO_PQ16_LUT;
+        for bits in 0..=u16::MAX {
+            let v = half_to_f32(bits);
+            assert_eq!(
+                pq_lut[bits as usize],
+                linear_scrgb_to_pq_u16(v),
+                "pq bits={bits:#06x}"
+            );
+            assert_eq!(
+                half_to_srgb_u8(bits),
+                linear_to_srgb_u8(v),
+                "srgb bits={bits:#06x}"
+            );
+        }
+    }
+
+    #[test]
+    fn prepare_display_cached_singleflight_encodes_once() {
+        use std::sync::Barrier;
+
+        let file = temp_jxr("singleflight", b"same-content");
+        let path = file.0.to_string_lossy().to_string();
+        let calls = Arc::new(AtomicU32::new(0));
+        let barrier = Arc::new(Barrier::new(4));
+        let png_bytes = Arc::new(
+            encode_rgba8_png_to_vec(&RgbaImage::from_pixel(2, 3, image::Rgba([1, 2, 3, 255])))
+                .unwrap(),
+        );
+
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let path = path.clone();
+                let calls = Arc::clone(&calls);
+                let barrier = Arc::clone(&barrier);
+                let png_bytes = Arc::clone(&png_bytes);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    prepare_display_cached(&path, |_| {
+                        calls.fetch_add(1, AtomicOrdering::SeqCst);
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                        Ok((2, 3, (*png_bytes).clone()))
+                    })
+                })
+            })
+            .collect();
+
+        let results: Vec<_> = handles
+            .into_iter()
+            .map(|h| h.join().unwrap().unwrap())
+            .collect();
+        assert_eq!(calls.load(AtomicOrdering::SeqCst), 1);
+        for res in &results[1..] {
+            assert_eq!(res, &results[0]);
+        }
+        assert_eq!((results[0].width, results[0].height), (2, 3));
     }
 
     #[test]

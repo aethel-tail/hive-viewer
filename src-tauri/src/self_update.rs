@@ -108,8 +108,30 @@ async fn probe_mirror(app: &AppHandle, prefix: &str) -> Result<Option<Update>, S
     Ok(Some(update))
 }
 
-async fn probe_first_mirror(app: &AppHandle) -> Result<Option<Update>, String> {
-    let probes = MIRROR_PREFIXES.map(|prefix| Box::pin(probe_mirror(app, prefix)));
+fn mirror_prefix_for_url(url: &Url) -> Option<&'static str> {
+    let raw = url.as_str();
+    MIRROR_PREFIXES
+        .iter()
+        .copied()
+        .find(|prefix| raw.starts_with(*prefix))
+}
+
+fn candidate_mirrors(skip: &[&str]) -> Vec<&'static str> {
+    MIRROR_PREFIXES
+        .iter()
+        .copied()
+        .filter(|prefix| !skip.contains(prefix))
+        .collect()
+}
+
+async fn probe_first_mirror(app: &AppHandle, skip: &[&str]) -> Result<Option<Update>, String> {
+    let candidates = candidate_mirrors(skip);
+    if candidates.is_empty() {
+        return Err("没有可用的 GitHub 镜像".to_string());
+    }
+    let probes = candidates
+        .into_iter()
+        .map(|prefix| Box::pin(probe_mirror(app, prefix)));
     match select_ok(probes).await {
         Ok((update, _)) => Ok(update),
         Err(err) => Err(format!("所有 GitHub 镜像均不可用: {err}")),
@@ -120,7 +142,7 @@ async fn probe_first_mirror(app: &AppHandle) -> Result<Option<Update>, String> {
 async fn fetch_update(app: &AppHandle) -> Result<Option<Update>, String> {
     match check_endpoint(app, direct_manifest_url()).await {
         Ok(update) => Ok(update),
-        Err(direct_err) => probe_first_mirror(app)
+        Err(direct_err) => probe_first_mirror(app, &[])
             .await
             .map_err(|mirror_err| format!("GitHub 直连失败（{direct_err}）；{mirror_err}")),
     }
@@ -169,25 +191,24 @@ async fn download_with_progress(app: &AppHandle, update: &Update) -> Result<Vec<
         .map_err(|e| e.to_string())
 }
 
-/// 并发探测选出首个镜像；若下载中断或验签失败，再逐个尝试其余镜像。
-async fn download_from_mirrors(app: &AppHandle) -> Result<(Update, Vec<u8>), String> {
-    let Some(first) = probe_first_mirror(app).await? else {
+/// 并发探测选出首个可用镜像（跳过已失败的镜像）；若下载中断或验签失败，再逐个尝试其余镜像。
+async fn download_from_mirrors(
+    app: &AppHandle,
+    skip_prefix: Option<&str>,
+) -> Result<(Update, Vec<u8>), String> {
+    let mut tried: Vec<&str> = skip_prefix.into_iter().collect();
+    let Some(first) = probe_first_mirror(app, &tried).await? else {
         return Err("镜像未提供可用新版本".to_string());
     };
-    let first_prefix = MIRROR_PREFIXES
-        .iter()
-        .copied()
-        .find(|prefix| first.download_url.as_str().starts_with(*prefix))
+    let first_prefix = mirror_prefix_for_url(&first.download_url)
         .expect("mirror URL retains its selected prefix");
     let mut last_error = match download_with_progress(app, &first).await {
         Ok(bytes) => return Ok((first, bytes)),
         Err(error) => format!("{first_prefix}: {error}"),
     };
+    tried.push(first_prefix);
 
-    for &prefix in &MIRROR_PREFIXES {
-        if prefix == first_prefix {
-            continue;
-        }
+    for prefix in candidate_mirrors(&tried) {
         match probe_mirror(app, prefix).await {
             Ok(Some(update)) => match download_with_progress(app, &update).await {
                 Ok(bytes) => return Ok((update, bytes)),
@@ -238,9 +259,10 @@ async fn run_update(app: &AppHandle) -> Result<(), String> {
     );
 
     // 下载与安装必须使用同一份元数据，确保验签版本和实际安装包一致。
+    let failed_mirror = mirror_prefix_for_url(&update.download_url);
     let (update, bytes) = match download_with_progress(app, &update).await {
         Ok(bytes) => (update, bytes),
-        Err(direct_err) => download_from_mirrors(app)
+        Err(direct_err) => download_from_mirrors(app, failed_mirror)
             .await
             .map_err(|mirror_err| format!("安装包下载失败（{direct_err}）；{mirror_err}"))?,
     };
@@ -340,7 +362,8 @@ pub fn start_self_update(app: AppHandle) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        is_allowed_release_artifact, mirror_artifact_url, mirror_manifest_url, DIRECT_MANIFEST_URL,
+        candidate_mirrors, is_allowed_release_artifact, mirror_artifact_url, mirror_manifest_url,
+        mirror_prefix_for_url, DIRECT_MANIFEST_URL, MIRROR_PREFIXES,
     };
     use url::Url;
 
@@ -379,5 +402,33 @@ mod tests {
             );
             assert!(mirror_artifact_url("https://gh-proxy.com/", &url).is_err());
         }
+    }
+
+    #[test]
+    fn mirror_prefix_for_url_distinguishes_direct_and_mirrored() {
+        let direct = Url::parse(
+            "https://github.com/aethel-tail/hive-viewer/releases/download/v1.5.0/setup.exe",
+        )
+        .unwrap();
+        assert_eq!(mirror_prefix_for_url(&direct), None);
+
+        for prefix in MIRROR_PREFIXES {
+            let mirrored = mirror_artifact_url(prefix, &direct).unwrap();
+            assert_eq!(mirror_prefix_for_url(&mirrored), Some(prefix));
+        }
+    }
+
+    #[test]
+    fn candidate_mirrors_filters_skipped_prefixes() {
+        assert_eq!(candidate_mirrors(&[]), MIRROR_PREFIXES.to_vec());
+        assert_eq!(
+            candidate_mirrors(&[MIRROR_PREFIXES[0]]),
+            vec![MIRROR_PREFIXES[1], MIRROR_PREFIXES[2]]
+        );
+        assert_eq!(
+            candidate_mirrors(&[MIRROR_PREFIXES[0], MIRROR_PREFIXES[2]]),
+            vec![MIRROR_PREFIXES[1]]
+        );
+        assert!(candidate_mirrors(&MIRROR_PREFIXES).is_empty());
     }
 }

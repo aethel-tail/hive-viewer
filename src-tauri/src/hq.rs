@@ -415,17 +415,32 @@ pub(crate) fn encode_png16_to_vec(img: &Rgba16Image, meta: &PngColorMeta) -> Res
         }
 
         // png crate 16bit 输入为 big-endian 字节流；重采样缓冲是 native u16。
-        let raw = img.as_raw();
-        let mut be_bytes = Vec::new();
-        be_bytes
-            .try_reserve_exact(raw.len().saturating_mul(2))
-            .map_err(|_| "分配 PNG 编码缓冲失败".to_string())?;
-        for &v in raw {
-            be_bytes.extend_from_slice(&v.to_be_bytes());
+        // 通过 stream_writer 逐行转换写入，避免整帧翻倍分配。
+        let row_samples = (img.width() as usize)
+            .checked_mul(4)
+            .ok_or_else(|| "图像行宽溢出".to_string())?;
+        let row_bytes = row_samples
+            .checked_mul(2)
+            .ok_or_else(|| "图像行字节数溢出".to_string())?;
+        let mut row_be = Vec::new();
+        row_be
+            .try_reserve_exact(row_bytes)
+            .map_err(|_| "分配 PNG 行缓冲失败".to_string())?;
+        row_be.resize(row_bytes, 0);
+        let mut stream = writer
+            .stream_writer()
+            .map_err(|e| format!("创建 PNG 像素流失败: {}", e))?;
+        for row in img.as_raw().chunks_exact(row_samples) {
+            for (&v, dst) in row.iter().zip(row_be.chunks_exact_mut(2)) {
+                dst.copy_from_slice(&v.to_be_bytes());
+            }
+            stream
+                .write_all(&row_be)
+                .map_err(|e| format!("写 PNG 像素失败: {}", e))?;
         }
-        writer
-            .write_image_data(&be_bytes)
-            .map_err(|e| format!("写 PNG 像素失败: {}", e))?;
+        stream
+            .finish()
+            .map_err(|e| format!("结束 PNG 像素流失败: {}", e))?;
         writer
             .finish()
             .map_err(|e| format!("收尾 PNG 失败: {}", e))?;
@@ -472,20 +487,108 @@ fn avif_hdr_metadata(
     Option<png::MasteringDisplayColorVolume>,
     Option<png::ContentLightLevelInfo>,
 ) {
-    if fs::metadata(path)
-        .map(|m| m.len() > 512 * 1024 * 1024)
-        .unwrap_or(true)
-    {
-        return (None, None);
-    }
-    let Ok(bytes) = fs::read(path) else {
+    let Ok(file) = fs::File::open(path) else {
         return (None, None);
     };
+    let Ok(meta) = file.metadata() else {
+        return (None, None);
+    };
+    let mut reader = BufReader::new(file);
     let mut result = (None, None);
-    walk_avif_metadata_boxes(&bytes, 0, &mut result);
+    walk_avif_metadata_boxes_reader(&mut reader, 0, meta.len(), 0, &mut result);
     result
 }
 
+fn walk_avif_metadata_boxes_reader<R: Read + Seek>(
+    reader: &mut R,
+    start: u64,
+    end: u64,
+    depth: u8,
+    result: &mut (
+        Option<png::MasteringDisplayColorVolume>,
+        Option<png::ContentLightLevelInfo>,
+    ),
+) {
+    if depth > 4 || (result.0.is_some() && result.1.is_some()) {
+        return;
+    }
+    let mut pos = start;
+    while result.0.is_none() || result.1.is_none() {
+        let Some(min_end) = pos.checked_add(8) else {
+            return;
+        };
+        if min_end > end {
+            return;
+        }
+        if reader.seek(SeekFrom::Start(pos)).is_err() {
+            return;
+        }
+        let mut hdr = [0u8; 8];
+        if reader.read_exact(&mut hdr).is_err() {
+            return;
+        }
+        let size32 = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as u64;
+        let kind = [hdr[4], hdr[5], hdr[6], hdr[7]];
+        let (header, size) = if size32 == 1 {
+            if pos.checked_add(16).is_none_or(|h_end| h_end > end) {
+                return;
+            }
+            let mut ext = [0u8; 8];
+            if reader.read_exact(&mut ext).is_err() {
+                return;
+            }
+            (16u64, u64::from_be_bytes(ext))
+        } else if size32 == 0 {
+            (8u64, end - pos)
+        } else {
+            (8u64, size32)
+        };
+        if size < header {
+            return;
+        }
+        let Some(box_end) = pos.checked_add(size) else {
+            return;
+        };
+        if box_end > end {
+            return;
+        }
+        let payload_start = pos + header;
+        let payload_len = box_end - payload_start;
+        match &kind {
+            b"meta" if payload_len >= 4 => {
+                walk_avif_metadata_boxes_reader(
+                    reader,
+                    payload_start + 4,
+                    box_end,
+                    depth + 1,
+                    result,
+                );
+            }
+            b"iprp" | b"ipco" => {
+                walk_avif_metadata_boxes_reader(reader, payload_start, box_end, depth + 1, result);
+            }
+            b"mdcv" if result.0.is_none() && payload_len == 24 => {
+                let mut buf = [0u8; 24];
+                if reader.read_exact(&mut buf).is_err() {
+                    return;
+                }
+                result.0 = parse_mdcv(&buf);
+            }
+            b"clli" if result.1.is_none() && payload_len == 4 => {
+                let mut buf = [0u8; 4];
+                if reader.read_exact(&mut buf).is_err() {
+                    return;
+                }
+                result.1 = parse_clli(&buf);
+            }
+            // 跳过其余盒（包括大 mdat）：下轮直接 seek 到 box_end，不读取载荷。
+            _ => {}
+        }
+        pos = box_end;
+    }
+}
+
+#[cfg(test)]
 fn walk_avif_metadata_boxes(
     bytes: &[u8],
     depth: u8,
@@ -494,40 +597,8 @@ fn walk_avif_metadata_boxes(
         Option<png::ContentLightLevelInfo>,
     ),
 ) {
-    if depth > 4 {
-        return;
-    }
-    let mut pos = 0usize;
-    while pos.checked_add(8).is_some_and(|end| end <= bytes.len()) {
-        let size32 = u32::from_be_bytes(bytes[pos..pos + 4].try_into().unwrap()) as u64;
-        let header = if size32 == 1 { 16usize } else { 8usize };
-        if pos.checked_add(header).is_none_or(|end| end > bytes.len()) {
-            return;
-        }
-        let size = if size32 == 1 {
-            u64::from_be_bytes(bytes[pos + 8..pos + 16].try_into().unwrap())
-        } else if size32 == 0 {
-            (bytes.len() - pos) as u64
-        } else {
-            size32
-        };
-        if size < header as u64 || size > (bytes.len() - pos) as u64 {
-            return;
-        }
-        let end = pos + size as usize;
-        let kind = &bytes[pos + 4..pos + 8];
-        let payload = &bytes[pos + header..end];
-        match kind {
-            b"meta" if payload.len() >= 4 => {
-                walk_avif_metadata_boxes(&payload[4..], depth + 1, result)
-            }
-            b"iprp" | b"ipco" => walk_avif_metadata_boxes(payload, depth + 1, result),
-            b"mdcv" if result.0.is_none() => result.0 = parse_mdcv(payload),
-            b"clli" if result.1.is_none() => result.1 = parse_clli(payload),
-            _ => {}
-        }
-        pos = end;
-    }
+    let mut cursor = std::io::Cursor::new(bytes);
+    walk_avif_metadata_boxes_reader(&mut cursor, 0, bytes.len() as u64, depth, result);
 }
 
 fn parse_mdcv(data: &[u8]) -> Option<png::MasteringDisplayColorVolume> {
@@ -1293,7 +1364,7 @@ pub(crate) fn prepare_hq_sync(
     }
 
     // CPU 重活串行：限制并发内存峰值，同时避免同一源重复解码编码。
-    let _guard = lock_unpoisoned(&HQ_LOCK);
+    let guard = lock_unpoisoned(&HQ_LOCK);
     if cache_is_valid(&out_path) {
         touch_cache(&out_path);
         let item = HqImage {
@@ -1335,6 +1406,8 @@ pub(crate) fn prepare_hq_sync(
         height: h,
     };
     mem_cache_put(&key, &item);
+    // 磁盘淘汰会调用慢速的回收站 Shell API，提前释放 HQ_LOCK 避免阻塞其他请求。
+    drop(guard);
     prune_disk_cache(&cache_dir, &out_path);
     Ok(Some(item))
 }
@@ -1855,5 +1928,170 @@ mod tests {
         let second = prepare_hq_sync(&p, 32, 24, "nearest").unwrap().unwrap();
         assert_eq!(first.path, second.path);
         assert!(Path::new(&second.path).is_file());
+    }
+
+    #[test]
+    fn avif_hdr_metadata_skips_large_and_largesize_mdat() {
+        struct CountingReader<R> {
+            inner: R,
+            bytes_read: u64,
+        }
+        impl<R: Read> Read for CountingReader<R> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.inner.read(buf)?;
+                self.bytes_read += n as u64;
+                Ok(n)
+            }
+        }
+        impl<R: Seek> Seek for CountingReader<R> {
+            fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+                self.inner.seek(pos)
+            }
+        }
+
+        fn make_box(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(8 + payload.len());
+            out.extend_from_slice(&((payload.len() + 8) as u32).to_be_bytes());
+            out.extend_from_slice(kind);
+            out.extend_from_slice(payload);
+            out
+        }
+        fn make_large_box(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(16 + payload.len());
+            out.extend_from_slice(&1u32.to_be_bytes());
+            out.extend_from_slice(kind);
+            out.extend_from_slice(&((payload.len() + 16) as u64).to_be_bytes());
+            out.extend_from_slice(payload);
+            out
+        }
+
+        let expected_mdcv = sample_mdcv();
+        let mut ipco_inner = make_box(b"mdcv", &mdcv_bytes(&expected_mdcv));
+        ipco_inner.extend(make_box(b"clli", &[0x27, 0x10, 0x03, 0xE8]));
+        let ipco = make_box(b"ipco", &ipco_inner);
+        let iprp = make_box(b"iprp", &ipco);
+        let mut meta_payload = vec![0, 0, 0, 0];
+        meta_payload.extend(iprp);
+        let meta_box = make_box(b"meta", &meta_payload);
+        let ftyp = make_box(b"ftyp", b"avif\0\0\0\0avif");
+        let mdat_payload = vec![0xABu8; 256 * 1024];
+
+        let mut with_normal_mdat = ftyp.clone();
+        with_normal_mdat.extend(make_box(b"mdat", &mdat_payload));
+        with_normal_mdat.extend(&meta_box);
+        let normal_file = TempFile::new("avif", &with_normal_mdat);
+        let (mdcv, clli) = avif_hdr_metadata(&normal_file.0);
+        assert_eq!(mdcv, Some(expected_mdcv));
+        assert_eq!(
+            clli,
+            Some(png::ContentLightLevelInfo {
+                max_content_light_level: 100_000_000,
+                max_frame_average_light_level: 10_000_000,
+            })
+        );
+
+        let mut with_large_mdat = ftyp;
+        with_large_mdat.extend(make_large_box(b"mdat", &mdat_payload));
+        with_large_mdat.extend(&meta_box);
+        let large_file = TempFile::new("avif", &with_large_mdat);
+        let (mdcv, clli) = avif_hdr_metadata(&large_file.0);
+        assert_eq!(mdcv, Some(expected_mdcv));
+        assert_eq!(
+            clli,
+            Some(png::ContentLightLevelInfo {
+                max_content_light_level: 100_000_000,
+                max_frame_average_light_level: 10_000_000,
+            })
+        );
+
+        // 确认遍历时跳过 mdat 载荷，只读取盒头和目标元数据。
+        let mut tracked = CountingReader {
+            inner: Cursor::new(with_large_mdat.as_slice()),
+            bytes_read: 0,
+        };
+        let mut parsed = (None, None);
+        walk_avif_metadata_boxes_reader(
+            &mut tracked,
+            0,
+            with_large_mdat.len() as u64,
+            0,
+            &mut parsed,
+        );
+        assert_eq!(parsed.0, Some(expected_mdcv));
+        assert!(parsed.1.is_some());
+        assert!(
+            tracked.bytes_read < 1024,
+            "应跳过 mdat 载荷，实际读取了 {} 字节",
+            tracked.bytes_read
+        );
+
+        // 畸形/溢出 64 位扩展长度与截断头部应安全停止。
+        for bad in [
+            vec![0, 0, 0, 1, b'm', b'd', b'a', b't', 0, 0, 0, 0], // 截断的 16B 头
+            vec![0, 0, 0, 1, b'm', b'd', b'a', b't', 0, 0, 0, 0, 0, 0, 0, 8], // size < 16
+            vec![
+                0, 0, 0, 1, b'm', b'd', b'a', b't', 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+            ], // size 越界/溢出
+        ] {
+            let mut out = (None, None);
+            walk_avif_metadata_boxes(&bad, 0, &mut out);
+            assert_eq!(out, (None, None));
+        }
+    }
+
+    #[test]
+    fn encode_png16_streams_multi_row_pixels_with_iend() {
+        let (w, h) = (17u32, 9u32);
+        let mut raw = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let r = ((x * 3_571 + y * 5_003) & 0xFFFF) as u16;
+                let g = ((x * 4_111 + y * 2_903 + 17_000) & 0xFFFF) as u16;
+                let b = 65_535u16.wrapping_sub(((x * 2_207 + y * 6_113) & 0xFFFF) as u16);
+                let a = if (x + y) % 3 == 0 {
+                    65_535
+                } else {
+                    32_768 + ((x * 997 + y * 1_511) & 0x7FFF) as u16
+                };
+                raw.extend_from_slice(&[r, g, b, a]);
+            }
+        }
+        let img = Rgba16Image::from_raw(w, h, raw).unwrap();
+        let meta = PngColorMeta {
+            cicp: Some(make_cicp(9, 16)),
+            mdcv: Some(sample_mdcv()),
+            clli: Some(png::ContentLightLevelInfo {
+                max_content_light_level: 100_000_000,
+                max_frame_average_light_level: 10_000_000,
+            }),
+            ..PngColorMeta::default()
+        };
+        let png_bytes = encode_png16_to_vec(&img, &meta).unwrap();
+        const IEND: [u8; 12] = [0, 0, 0, 0, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82];
+        assert!(png_bytes.ends_with(&IEND), "PNG 结尾缺少有效 IEND 块");
+
+        let mut reader = png::Decoder::new(Cursor::new(&png_bytes))
+            .read_info()
+            .unwrap();
+        assert_eq!(reader.info().bit_depth, png::BitDepth::Sixteen);
+        assert_eq!(reader.info().color_type, png::ColorType::Rgba);
+        assert_eq!(reader.info().coding_independent_code_points, meta.cicp);
+        assert_eq!(reader.info().mastering_display_color_volume, meta.mdcv);
+        assert_eq!(reader.info().content_light_level, meta.clli);
+
+        let mut buf = vec![0u8; reader.output_buffer_size().unwrap()];
+        let out = reader.next_frame(&mut buf).unwrap();
+        assert_eq!((out.width, out.height), (w, h));
+        let data = &buf[..out.buffer_size()];
+        let expected = img.as_raw();
+        assert_eq!(data.len(), expected.len() * 2);
+        for (i, (&exp, chunk)) in expected.iter().zip(data.chunks_exact(2)).enumerate() {
+            assert_eq!(
+                u16::from_be_bytes([chunk[0], chunk[1]]),
+                exp,
+                "样本索引 {} 字节序或像素值不匹配",
+                i
+            );
+        }
     }
 }

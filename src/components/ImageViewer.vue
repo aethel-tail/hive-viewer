@@ -9,6 +9,8 @@ const ZOOM_MIN = 25;
 const ZOOM_MAX = 3200;
 const WHEEL_COOLDOWN_MS = 33;
 const HQ_DEBOUNCE_MS = 150; // 高画质位图重生成防抖（缩放/窗口停稳后执行）
+const HQ_MAX_PIXELS = 12_000_000; // 与 @/hqDownscale 保持一致，避免超预算时静态引入该模块
+const NATIVE_HQ_NULL_LIMIT = 500;
 const TAURI_AVAILABLE = "__TAURI_INTERNALS__" in window;
 
 type Size = { w: number; h: number };
@@ -153,6 +155,22 @@ const hqSources: (HTMLImageElement | null)[][] = [
 ];
 const hqTimers: (number | null)[] = [null, null];
 const hqTokens = [0, 0];
+const nativeHqNullPaths = new Set<string>();
+
+function rememberNativeHqNull(path: string) {
+  if (nativeHqNullPaths.size >= NATIVE_HQ_NULL_LIMIT) {
+    const oldest = nativeHqNullPaths.values().next().value;
+    if (oldest !== undefined) {
+      nativeHqNullPaths.delete(oldest);
+    }
+  }
+  nativeHqNullPaths.add(path);
+}
+
+watch(
+  () => store.files,
+  () => nativeHqNullPaths.clear(),
+);
 
 function hqRef(i: number, which: 0 | 1, el: unknown) {
   const key = `${i}:${which}`;
@@ -216,33 +234,51 @@ async function runHq(i: number) {
     }
     // ponytail: 只按扩展名跳过 GIF；动画 WebP 无法廉价探测，命中该路径会停在首帧
     const src = store.files[L.group[t.which]]?.path ?? "";
-    if (src.toLowerCase().endsWith(".gif")) {
+    const lowerSrc = src.toLowerCase();
+    if (lowerSrc.endsWith(".gif")) {
       continue; // 动图交给 <img> 播放，静态位图会定格
+    }
+    const isDng = lowerSrc.endsWith(".dng");
+    const isJxr = lowerSrc.endsWith(".jxr");
+    if (t.w <= 0 || t.h <= 0 || t.w * t.h > HQ_MAX_PIXELS) {
+      releaseHqPage(i, t.which);
+      continue;
+    }
+    const sameAsImg = t.w === img.naturalWidth && t.h === img.naturalHeight;
+    if (!isDng && !isJxr && sameAsImg) {
+      releaseHqPage(i, t.which);
+      continue;
     }
     // 优先走原生 prepare_hq：HDR/高位深源直接产出缓存文件，避免经过 8bit canvas 丢 HDR。
     // 注意：原生缓存返回后必须直接用 <img> 显示，禁止再 drawImage 进 8bit 2D canvas。
     let nativeHq: { path: string; width: number; height: number } | null = null;
-    try {
-      nativeHq = TAURI_AVAILABLE
-        ? await invoke<{ path: string; width: number; height: number } | null>("prepare_hq", {
+    if (TAURI_AVAILABLE && !nativeHqNullPaths.has(src)) {
+      try {
+        nativeHq = await invoke<{ path: string; width: number; height: number } | null>(
+          "prepare_hq",
+          {
             path: src,
             targetW: t.w,
             targetH: t.h,
             algorithm: alg,
-          })
-        : null;
-    } catch {
-      // 原生命令抛错：保持原 <img>，不退回已知会丢 HDR 的旧 canvas 路径
+          },
+        );
+      } catch {
+        // 原生命令抛错：保持原 <img>，不退回已知会丢 HDR 的旧 canvas 路径
+        if (token !== hqTokens[i] || L.uri !== uri) {
+          return;
+        }
+        if (!L.hq[t.which]) {
+          releaseHqPage(i, t.which);
+        }
+        continue;
+      }
       if (token !== hqTokens[i] || L.uri !== uri) {
-        return;
+        return; // 已过期（换图或重新调度）
       }
-      if (!L.hq[t.which]) {
-        releaseHqPage(i, t.which);
+      if (!nativeHq && src && !isDng && !isJxr && !sameAsImg) {
+        rememberNativeHqNull(src);
       }
-      continue;
-    }
-    if (token !== hqTokens[i] || L.uri !== uri) {
-      return; // 已过期（换图或重新调度）
     }
     if (nativeHq) {
       const assetUrl = convertFileSrc(nativeHq.path);
@@ -267,17 +303,21 @@ async function runHq(i: number) {
       continue;
     }
 
-    if (src.toLowerCase().endsWith(".jxr")) {
+    if (isJxr) {
       // shortcut: SDR JXR 也跳过 canvas HQ 回退，需细分时再让 prepare_jxr 返回 HDR 标记。
       releaseHqPage(i, t.which);
       continue;
     }
 
     // 原生返回 null（普通 SDR 等）：走旧 canvas 降采样路径
+    const existingEl = hqCanvasEls.get(`${i}:${t.which}`);
     let result: HTMLCanvasElement | null = null;
     try {
       const { hqDownscale } = await import("@/hqDownscale");
-      result = await hqDownscale(img, t.w, t.h, alg);
+      result = await hqDownscale(img, t.w, t.h, alg, {
+        target: existingEl,
+        isStale: () => token !== hqTokens[i] || L.uri !== uri,
+      });
     } catch {
       result = null;
     }
@@ -287,6 +327,10 @@ async function runHq(i: number) {
     if (!result) {
       // 不适用（同尺寸/超预算）或失败：退回 <img>
       releaseHqPage(i, t.which);
+      continue;
+    }
+    if (existingEl && result === existingEl) {
+      L.hq[t.which] = { w: existingEl.width, h: existingEl.height };
       continue;
     }
     if (!hqCanvasEls.get(`${i}:${t.which}`) && L.hq[t.which]?.uri) {
@@ -434,6 +478,10 @@ const isPanning = ref(false);
 let panPointerId: number | null = null;
 let lastPointerX = 0;
 let lastPointerY = 0;
+let panRafId: number | null = null;
+let pendingPanDx = 0;
+let pendingPanDy = 0;
+let panLayer: Layer | null = null;
 
 // 图片当前的实际可视尺寸（含缩放；双页为整组的排版尺寸）
 function layerVisualSize(L: Layer): Size | null {
@@ -499,6 +547,23 @@ function stageTransform(L: Layer) {
   return { transform: `translate(${L.panX}px, ${L.panY}px) rotate(${rotation.value}deg)` };
 }
 
+function flushPan() {
+  if (panRafId !== null) {
+    cancelAnimationFrame(panRafId);
+    panRafId = null;
+  }
+  const dx = pendingPanDx;
+  const dy = pendingPanDy;
+  pendingPanDx = 0;
+  pendingPanDy = 0;
+  if ((dx === 0 && dy === 0) || !panLayer || panLayer !== activeLayer.value) {
+    return;
+  }
+  panLayer.panX += dx;
+  panLayer.panY += dy;
+  clampPan(panLayer);
+}
+
 function onPointerDown(e: PointerEvent) {
   if (!e.isPrimary || e.button !== 0 || !canPan.value) {
     return;
@@ -507,6 +572,9 @@ function onPointerDown(e: PointerEvent) {
   panPointerId = e.pointerId;
   lastPointerX = e.clientX;
   lastPointerY = e.clientY;
+  panLayer = activeLayer.value;
+  pendingPanDx = 0;
+  pendingPanDy = 0;
   isPanning.value = true;
   viewerEl.value?.setPointerCapture(e.pointerId);
 }
@@ -515,16 +583,19 @@ function onPointerMove(e: PointerEvent) {
   if (!isPanning.value || e.pointerId !== panPointerId) {
     return;
   }
-  const L = activeLayer.value;
-  L.panX += e.clientX - lastPointerX;
-  L.panY += e.clientY - lastPointerY;
+  pendingPanDx += e.clientX - lastPointerX;
+  pendingPanDy += e.clientY - lastPointerY;
   lastPointerX = e.clientX;
   lastPointerY = e.clientY;
-  clampPan(L);
+  if (panRafId === null) {
+    panRafId = requestAnimationFrame(flushPan);
+  }
 }
 
 function stopPan() {
+  flushPan();
   const id = panPointerId;
+  panLayer = null;
   panPointerId = null;
   isPanning.value = false;
   if (id !== null && viewerEl.value?.hasPointerCapture(id)) {
@@ -541,6 +612,7 @@ function endPan(e: PointerEvent) {
 
 // 旋转时把平移向量一起旋转，保持当前观察的图片区域仍在视野中央
 function rotatePan(deg: 90 | -90) {
+  flushPan();
   const L = activeLayer.value;
   if (!L.uri) {
     return;
@@ -574,18 +646,26 @@ const emit = defineEmits<{
 
 watch(displayZoom, (value) => emit("update:displayZoom", value), { immediate: true });
 
-function updateContainerSize() {
-  if (viewerEl.value) {
-    const r = viewerEl.value.getBoundingClientRect();
-    containerSize.value = { w: r.width, h: r.height };
+function setContainerSize(w: number, h: number) {
+  if (containerSize.value?.w === w && containerSize.value?.h === h) {
+    return;
   }
+  containerSize.value = { w, h };
 }
 
 let resizeObs: ResizeObserver | null = null;
 
 onMounted(() => {
-  updateContainerSize();
-  resizeObs = new ResizeObserver(updateContainerSize);
+  if (viewerEl.value) {
+    const r = viewerEl.value.getBoundingClientRect();
+    setContainerSize(r.width, r.height);
+  }
+  resizeObs = new ResizeObserver((entries) => {
+    const r = entries[0]?.contentRect;
+    if (r) {
+      setContainerSize(r.width, r.height);
+    }
+  });
   if (viewerEl.value) {
     resizeObs.observe(viewerEl.value);
   }
@@ -595,6 +675,13 @@ onMounted(() => {
 onUnmounted(() => {
   resizeObs?.disconnect();
   window.removeEventListener("blur", stopPan);
+  if (panRafId !== null) {
+    cancelAnimationFrame(panRafId);
+    panRafId = null;
+  }
+  pendingPanDx = 0;
+  pendingPanDy = 0;
+  panLayer = null;
   for (const t of hqTimers) {
     if (t !== null) {
       clearTimeout(t);
