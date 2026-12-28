@@ -12,7 +12,9 @@ const { topToolbarLocked, slideshowActive, slideshowInterval, slideshowOrder, sl
 const { visible, rootProps } = useBarVisibility(topToolbarLocked);
 
 defineProps<{
+  title: string;
   isFullscreen: boolean;
+  isMaximized: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -20,11 +22,19 @@ const emit = defineEmits<{
   viewExif: [];
   openSettings: [];
   openConvert: [];
+  minimize: [];
+  toggleMaximize: [];
+  close: [];
 }>();
 </script>
 
 <template>
-  <div class="top-toolbar" v-bind="rootProps" :class="{ hidden: !visible }">
+  <div
+    class="top-toolbar"
+    v-bind="rootProps"
+    :class="{ hidden: !visible }"
+    :data-tauri-drag-region="isFullscreen || !visible ? 'false' : ''"
+  >
     <!-- Left button group -->
     <div class="toolbar-group left-group">
       <button class="tb-btn exif-btn" :title="t('toolbar.viewExif')" @click="emit('viewExif')">
@@ -58,7 +68,13 @@ const emit = defineEmits<{
       </button>
     </div>
 
-    <span class="spacer"></span>
+    <div
+      class="title-drag-area"
+      :data-tauri-drag-region="isFullscreen || !visible ? 'false' : 'deep'"
+      :title="title"
+    >
+      <span class="window-title">{{ title }}</span>
+    </div>
 
     <!-- Right button group: existing functionality -->
     <div class="toolbar-group right-group">
@@ -294,17 +310,68 @@ const emit = defineEmits<{
         </svg>
       </button>
     </div>
+
+    <span class="win-divider" aria-hidden="true"></span>
+
+    <div class="window-controls">
+      <button class="win-btn" :title="t('toolbar.minimize')" @click="emit('minimize')">
+        <svg
+          viewBox="0 0 12 12"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.2"
+          stroke-linecap="round"
+        >
+          <line x1="2" y1="6" x2="10" y2="6" />
+        </svg>
+      </button>
+      <button
+        class="win-btn"
+        :title="isMaximized ? t('toolbar.restore') : t('toolbar.maximize')"
+        @click="emit('toggleMaximize')"
+      >
+        <svg
+          v-if="!isMaximized"
+          viewBox="0 0 12 12"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.2"
+        >
+          <rect x="2" y="2" width="8" height="8" rx="1" />
+        </svg>
+        <svg v-else viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.2">
+          <rect x="2" y="4" width="6" height="6" rx="0.8" />
+          <path
+            d="M4 4V2.8A0.8 0.8 0 0 1 4.8 2H9.2A0.8 0.8 0 0 1 10 2.8V7.2A0.8 0.8 0 0 1 9.2 8H8"
+          />
+        </svg>
+      </button>
+      <button class="win-btn win-close" :title="t('toolbar.close')" @click="emit('close')">
+        <svg
+          viewBox="0 0 12 12"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.2"
+          stroke-linecap="round"
+        >
+          <line x1="2.5" y1="2.5" x2="9.5" y2="9.5" />
+          <line x1="9.5" y1="2.5" x2="2.5" y2="9.5" />
+        </svg>
+      </button>
+    </div>
   </div>
 </template>
 
 <style scoped>
 .top-toolbar {
   position: relative;
+  z-index: 25;
   display: flex;
   flex-shrink: 0;
-  gap: 10px;
+  gap: 8px;
   align-items: center;
-  padding: 10px 16px;
+  height: var(--titlebar-h);
+  padding: 0 0 0 12px;
   background: linear-gradient(180deg, var(--panel-a) 0%, var(--panel-b) 100%);
   border-bottom: 1px solid var(--border-soft);
   box-shadow:
@@ -323,19 +390,36 @@ const emit = defineEmits<{
   bottom: -3px;
   left: 0;
   height: 3px;
+  pointer-events: none;
   content: "";
   background: linear-gradient(180deg, rgb(240 220 170 / 25%) 0%, transparent 100%);
 }
 
-.top-toolbar .spacer {
+.title-drag-area {
+  display: flex;
   flex: 1;
+  align-items: center;
+  min-width: 0;
+  height: 100%;
+  padding: 0 6px;
+  overflow: hidden;
+  user-select: none;
+}
+
+.window-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: 0.82rem;
+  font-weight: 500;
+  color: var(--fg-muted);
+  white-space: nowrap;
 }
 
 .tb-btn {
   display: inline-flex;
   gap: 6px;
   align-items: center;
-  padding: 6px 14px;
+  padding: 5px 11px;
   font-family: var(--font);
   font-size: 0.82rem;
   color: var(--fg);
@@ -517,12 +601,12 @@ const emit = defineEmits<{
 
 @media (width <= 640px) {
   .top-toolbar {
-    gap: 6px;
-    padding: 8px 10px;
+    gap: 4px;
+    padding: 0 0 0 8px;
   }
 
   .tb-btn {
-    padding: 5px 10px;
+    padding: 4px 8px;
     font-size: 0.78rem;
   }
 }
@@ -531,6 +615,10 @@ const emit = defineEmits<{
   opacity: 0;
   transform: translateY(-12px);
   transition-timing-function: ease-in;
+}
+
+.top-toolbar.hidden > * {
+  pointer-events: none;
 }
 
 .lock-toggle {
@@ -576,12 +664,12 @@ const emit = defineEmits<{
 
 .toolbar-group {
   display: flex;
-  gap: 10px;
+  gap: 6px;
   align-items: center;
 }
 
 .exif-btn {
-  padding: 6px 10px;
+  padding: 5px 8px;
   color: var(--fg-muted);
 }
 
@@ -597,13 +685,78 @@ const emit = defineEmits<{
   filter: drop-shadow(0 1px 2px var(--glow));
 }
 
+.win-divider {
+  flex-shrink: 0;
+  width: 1px;
+  height: 18px;
+  margin-left: 2px;
+  background: var(--border-alpha);
+}
+
+.window-controls {
+  display: flex;
+  flex-shrink: 0;
+  align-items: stretch;
+  height: 100%;
+}
+
+.win-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 46px;
+  height: 100%;
+  color: var(--fg-muted);
+  cursor: pointer;
+  background: transparent;
+  border: none;
+  border-radius: 0;
+  isolation: isolate;
+}
+
+.win-btn::before {
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  content: "";
+  background: var(--muted);
+  opacity: 0;
+  transition: opacity 150ms;
+}
+
+.win-btn:hover::before {
+  opacity: 1;
+}
+
+.win-btn:hover {
+  color: var(--fg);
+}
+
+.win-btn svg {
+  width: 12px;
+  height: 12px;
+}
+
+.win-close::before {
+  background: var(--danger);
+}
+
+.win-close:hover {
+  color: #fff;
+}
+
 @media (width <= 640px) {
   .toolbar-group {
-    gap: 6px;
+    gap: 4px;
   }
 
   .exif-btn {
-    padding: 5px 8px;
+    padding: 4px 7px;
+  }
+
+  .win-btn {
+    width: 38px;
   }
 }
 </style>

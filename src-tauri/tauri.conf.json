@@ -16,6 +16,7 @@
         "title": "Hive Viewer",
         "width": 1200,
         "height": 900,
+        "decorations": false,
         "create": false
       }
     ],

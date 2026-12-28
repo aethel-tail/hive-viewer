@@ -31,7 +31,7 @@ function onClick() {
 <style scoped>
 .message {
   position: fixed;
-  top: 64px;
+  top: calc(var(--titlebar-h) + 12px);
   left: 50%;
   z-index: 40;
   padding: 8px 18px;

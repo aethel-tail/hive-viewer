@@ -111,7 +111,7 @@ function copyMakerNote(value: string) {
 <style scoped>
 .exif-panel {
   position: fixed;
-  top: 56px;
+  top: var(--titlebar-h);
   bottom: 0;
   left: 0;
   z-index: 20;
@@ -222,7 +222,6 @@ function copyMakerNote(value: string) {
 
 @media (width <= 640px) {
   .exif-panel {
-    top: 48px;
     width: 280px;
   }
 }

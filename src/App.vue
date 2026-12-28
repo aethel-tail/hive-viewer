@@ -1,10 +1,10 @@
 <script setup lang="ts">
-import { ref, watch, onMounted, onUnmounted, defineAsyncComponent } from "vue";
+import { ref, computed, watch, onMounted, onUnmounted, defineAsyncComponent } from "vue";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { useViewerStore } from "@/stores/viewer";
-import { t, locale } from "@/i18n";
+import { t } from "@/i18n";
 import { useGeneralSettingsEffects } from "@/composables/useGeneralSettingsEffects";
 import ImageViewer from "@/components/ImageViewer.vue";
 import TopToolbar from "@/components/TopToolbar.vue";
@@ -21,6 +21,7 @@ useGeneralSettingsEffects();
 const imageViewerRef = ref<InstanceType<typeof ImageViewer> | null>(null);
 const displayZoom = ref(100);
 const isFullscreen = ref(false);
+const isMaximized = ref(false);
 
 // 总在最前：设置变化立即生效。新窗口默认不置顶，跳过首次 false，避免首帧前多发一次无效 IPC。
 let initialAlwaysOnTop = true;
@@ -142,6 +143,46 @@ async function exitApp() {
   }
 }
 
+async function minimizeWindow() {
+  try {
+    await getCurrentWebviewWindow().minimize();
+  } catch (e) {
+    console.error("Minimize failed:", e);
+  }
+}
+
+async function toggleMaximize() {
+  if (isFullscreen.value) {
+    await exitFullscreen();
+    return;
+  }
+  try {
+    const win = getCurrentWebviewWindow();
+    await win.toggleMaximize();
+    isMaximized.value = await win.isMaximized();
+  } catch (e) {
+    console.error("Toggle maximize failed:", e);
+  }
+}
+
+async function closeWindow() {
+  try {
+    await getCurrentWebviewWindow().close();
+  } catch (e) {
+    console.error("Close failed:", e);
+  }
+}
+
+async function syncWindowState() {
+  try {
+    const win = getCurrentWebviewWindow();
+    isFullscreen.value = await win.isFullscreen();
+    if (!(await win.isMinimized())) {
+      isMaximized.value = await win.isMaximized();
+    }
+  } catch {}
+}
+
 // 全局水波纹：事件委托，按下时在 <button> 内插入 .ripple 子元素。
 // 动画仅 transform/opacity（合成器），元素随 animationend 自清理；
 // 尊重 prefers-reduced-motion。
@@ -174,7 +215,9 @@ function spawnRipple(e: PointerEvent) {
 let unlistenOpenFile: UnlistenFn | null = null;
 let unlistenDragDrop: UnlistenFn | null = null;
 let unlistenClose: UnlistenFn | null = null;
+let unlistenResized: UnlistenFn | null = null;
 let unlistenSelfUpdate: UnlistenFn | null = null;
+let resizeSyncTimer: ReturnType<typeof setTimeout> | null = null;
 // 程序主动关窗时置位，避免 onCloseRequested 再次弹确认
 let closingApp = false;
 
@@ -187,24 +230,27 @@ function isImagePath(p: string): boolean {
   return IMAGE_EXTS.includes(ext);
 }
 
+const windowTitle = computed(() => {
+  const f = store.currentFile;
+  if (!f) {
+    return t("app.name");
+  }
+  if (store.isDual && store.groupIndices.length === 2) {
+    const a = store.files[store.groupIndices[0]];
+    const b = store.files[store.groupIndices[1]];
+    return a && b ? `${a.name}  +  ${b.name}` : f.name;
+  }
+  return f.name;
+});
+
 watch(
-  // locale 入依赖：未打开文件时切语言，默认标题也要跟着变
-  () => [store.currentFile, store.isDual, store.groupIndices, locale.value] as const,
-  async () => {
-    const win = getCurrentWebviewWindow();
-    const f = store.currentFile;
-    let title = t("app.name");
-    if (f) {
-      if (store.isDual && store.groupIndices.length === 2) {
-        const a = store.files[store.groupIndices[0]];
-        const b = store.files[store.groupIndices[1]];
-        title = a && b ? `${a.name}  +  ${b.name}` : f.name;
-      } else {
-        title = f.name;
-      }
-    }
-    await win.setTitle(title);
+  windowTitle,
+  async (title) => {
+    try {
+      await getCurrentWebviewWindow().setTitle(title);
+    } catch {}
   },
+  { immediate: true },
 );
 
 watch(
@@ -399,9 +445,17 @@ onMounted(async () => {
     }
   }
 
+  await syncWindowState();
   try {
-    const win = getCurrentWebviewWindow();
-    isFullscreen.value = await win.isFullscreen();
+    unlistenResized = await getCurrentWebviewWindow().onResized(() => {
+      if (resizeSyncTimer !== null) {
+        clearTimeout(resizeSyncTimer);
+      }
+      resizeSyncTimer = setTimeout(() => {
+        resizeSyncTimer = null;
+        void syncWindowState();
+      }, 80);
+    });
   } catch {}
 
   // 原生标题栏 X / Alt+F4：转换进行中时确认（关窗即退出，会中止剩余转换）
@@ -422,9 +476,14 @@ onUnmounted(() => {
   window.removeEventListener("keydown", onKeydown);
   window.removeEventListener("pointerdown", spawnRipple, true);
   window.removeEventListener("contextmenu", onContextMenu);
+  if (resizeSyncTimer !== null) {
+    clearTimeout(resizeSyncTimer);
+    resizeSyncTimer = null;
+  }
   unlistenOpenFile?.();
   unlistenDragDrop?.();
   unlistenClose?.();
+  unlistenResized?.();
   unlistenSelfUpdate?.();
 });
 </script>
@@ -470,11 +529,16 @@ onUnmounted(() => {
     <ConvertDialog v-if="convertVisible && store.currentFile" @close="convertVisible = false" />
 
     <TopToolbar
+      :title="windowTitle"
       :isFullscreen="isFullscreen"
+      :isMaximized="isMaximized"
       @toggleFullscreen="toggleFullscreen"
       @viewExif="onViewExif"
       @openSettings="openSettings"
       @openConvert="convertVisible = true"
+      @minimize="minimizeWindow"
+      @toggleMaximize="toggleMaximize"
+      @close="closeWindow"
     />
 
     <div style="flex: 1; pointer-events: none"></div>

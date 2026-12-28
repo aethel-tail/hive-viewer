@@ -772,7 +772,7 @@ defineExpose({
   <div
     ref="viewerEl"
     class="viewer-layer"
-    :class="{ 'can-pan': canPan, panning: isPanning }"
+    :class="{ 'can-pan': canPan, panning: isPanning, 'below-titlebar': store.topToolbarLocked }"
     :style="{
       '--rot': rotation + 'deg',
       imageRendering: store.generalSettings.resampling === 'nearest' ? 'pixelated' : 'auto',
@@ -926,6 +926,10 @@ defineExpose({
   touch-action: none;
   background: var(--bg);
   perspective: 1200px;
+}
+
+.viewer-layer.below-titlebar {
+  top: var(--titlebar-h);
 }
 
 /* 可拖动时给出抓手光标；拖动中禁用 stage 的 transform 过渡，保证跟手 */

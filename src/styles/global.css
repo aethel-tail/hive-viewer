@@ -37,6 +37,7 @@
   --radius-sm: 6px;
   --radius-md: 10px;
   --radius-lg: 16px;
+  --titlebar-h: 44px;
   /* 默认字体链：思源系列优先 → 苹果系列 → 微软雅黑兜底 */
   --font-default:
     "Source Han Sans SC", "Source Han Sans CN", "Noto Sans CJK SC", "Noto Sans SC", "PingFang SC",
@@ -143,6 +144,12 @@
   --accent: #7c9cf0;
   --accent-hover: #6a86d8;
   --accent-soft: rgba(124, 156, 240, 0.16);
+}
+
+@media (width <= 640px) {
+  :root {
+    --titlebar-h: 40px;
+  }
 }
 
 html,
