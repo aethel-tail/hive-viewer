@@ -391,10 +391,26 @@ pub(crate) fn encode_png16_to_vec(img: &Rgba16Image, meta: &PngColorMeta) -> Res
     info.source_gamma = meta.gamma;
     info.source_chromaticities = meta.chrm;
 
+    let row_samples = (img.width() as usize)
+        .checked_mul(4)
+        .ok_or_else(|| "图像行宽溢出".to_string())?;
+    let row_bytes = row_samples
+        .checked_mul(2)
+        .ok_or_else(|| "图像行字节数溢出".to_string())?;
     let mut out = Vec::new();
+    if let Some(est_cap) = row_bytes
+        .checked_add(1)
+        .and_then(|stride| stride.checked_mul(img.height() as usize))
+        .and_then(|pixels| pixels.checked_add(65_536))
     {
-        let encoder = png::Encoder::with_info(&mut out, info)
+        out.try_reserve_exact(est_cap)
+            .map_err(|_| format!("分配 PNG 输出缓冲失败（{} 字节）", est_cap))?;
+    }
+    {
+        let mut encoder = png::Encoder::with_info(&mut out, info)
             .map_err(|e| format!("创建 PNG 编码器失败: {}", e))?;
+        // 仅用于 %TEMP% 显示/HQ 缓存：禁用 deflate 与自适应滤波，避免 16bit HDR 大图耗时数秒。
+        encoder.set_compression(png::Compression::NoCompression);
         let mut writer = encoder
             .write_header()
             .map_err(|e| format!("写 PNG 头失败: {}", e))?;
@@ -415,20 +431,14 @@ pub(crate) fn encode_png16_to_vec(img: &Rgba16Image, meta: &PngColorMeta) -> Res
         }
 
         // png crate 16bit 输入为 big-endian 字节流；重采样缓冲是 native u16。
-        // 通过 stream_writer 逐行转换写入，避免整帧翻倍分配。
-        let row_samples = (img.width() as usize)
-            .checked_mul(4)
-            .ok_or_else(|| "图像行宽溢出".to_string())?;
-        let row_bytes = row_samples
-            .checked_mul(2)
-            .ok_or_else(|| "图像行字节数溢出".to_string())?;
+        // 通过 1 MiB stream_writer 逐行转换写入，避免整帧翻倍分配并减少 4 KiB IDAT 碎片。
         let mut row_be = Vec::new();
         row_be
             .try_reserve_exact(row_bytes)
             .map_err(|_| "分配 PNG 行缓冲失败".to_string())?;
         row_be.resize(row_bytes, 0);
         let mut stream = writer
-            .stream_writer()
+            .stream_writer_with_size(1024 * 1024)
             .map_err(|e| format!("创建 PNG 像素流失败: {}", e))?;
         for row in img.as_raw().chunks_exact(row_samples) {
             for (&v, dst) in row.iter().zip(row_be.chunks_exact_mut(2)) {
@@ -995,6 +1005,7 @@ enum SourceKind {
     },
     Avif,
     Dng,
+    Jxr,
     UltraHdr(UhdrParts),
 }
 
@@ -1018,6 +1029,22 @@ fn classify(
         // DNG 方向需显影时才准确，同尺寸判断放到解码后、编码前。
         return Ok(Some(Plan {
             kind: SourceKind::Dng,
+            tw,
+            th,
+            algo,
+            ext: "png",
+        }));
+    }
+
+    if crate::jxr::is_jxr(path) {
+        let Some((sw, sh)) = crate::jxr::probe_hdr_dims_for_hq(path_str)? else {
+            return Ok(None);
+        };
+        if (tw, th) == (sw, sh) {
+            return Ok(None);
+        }
+        return Ok(Some(Plan {
+            kind: SourceKind::Jxr,
             tw,
             th,
             algo,
@@ -1205,6 +1232,24 @@ fn build_artifact(path: &Path, plan: &Plan) -> Result<Option<(Vec<u8>, u32, u32)
                 plan.th,
             )))
         }
+        SourceKind::Jxr => {
+            let Some(img) = crate::jxr::decode_hdr_pq16_for_hq(path)? else {
+                return Ok(None);
+            };
+            if img.width() == plan.tw && img.height() == plan.th {
+                return Ok(None);
+            }
+            let resized = resize_rgba16(&img, plan.tw, plan.th, plan.algo)?;
+            let meta = PngColorMeta {
+                cicp: Some(make_cicp(1, 16)),
+                ..PngColorMeta::default()
+            };
+            Ok(Some((
+                encode_png16_to_vec(&resized, &meta)?,
+                plan.tw,
+                plan.th,
+            )))
+        }
         SourceKind::UltraHdr(parts) => {
             let bytes = build_ultrahdr(parts, path, plan.tw, plan.th, plan.algo)?;
             Ok(Some((bytes, plan.tw, plan.th)))
@@ -1336,10 +1381,6 @@ pub(crate) fn prepare_hq_sync(
         return Ok(None);
     }
     let path = Path::new(path_str);
-    if crate::jxr::is_jxr(path) {
-        let display = crate::jxr::prepare_display(path_str)?;
-        return prepare_hq_sync(&display.path, target_w, target_h, algorithm);
-    }
     let algo = Algo::from_name(algorithm);
     let Some(plan) = classify(path, path_str, tw, th, algo)? else {
         return Ok(None);
@@ -2092,6 +2133,47 @@ mod tests {
                 "样本索引 {} 字节序或像素值不匹配",
                 i
             );
+        }
+    }
+
+    #[test]
+    fn encode_png16_uses_large_idat_chunk_buffer() {
+        let img = Rgba16Image::from_pixel(128, 128, image::Rgba([40_000, 20_000, 10_000, 65_535]));
+        let meta = PngColorMeta {
+            cicp: Some(make_cicp(1, 16)),
+            ..PngColorMeta::default()
+        };
+        let png_bytes = encode_png16_to_vec(&img, &meta).unwrap();
+        assert_eq!(&png_bytes[..8], b"\x89PNG\r\n\x1a\n");
+        let mut pos = 8usize;
+        let mut idat_lens = Vec::new();
+        while pos + 12 <= png_bytes.len() {
+            let len = u32::from_be_bytes(png_bytes[pos..pos + 4].try_into().unwrap()) as usize;
+            let kind = &png_bytes[pos + 4..pos + 8];
+            if kind == b"IDAT" {
+                idat_lens.push(len);
+            }
+            pos = pos + 12 + len;
+            if kind == b"IEND" {
+                break;
+            }
+        }
+        assert_eq!(pos, png_bytes.len());
+        eprintln!("128x128 RGBA16 IDAT chunk lengths: {:?}", idat_lens);
+        // png 0.18.1 StreamWriter::finish 在 ZlibEncoder::finish 前先 flush 一次，
+        // 因此除主数据块外可能附带一个极小的 zlib 收尾块；绝不应退化为数十个 4 KiB 碎片块。
+        assert!(
+            (1..=2).contains(&idat_lens.len()),
+            "128x128 RGBA16 不应拆分成大量小 IDAT 块: {:?}",
+            idat_lens
+        );
+        assert!(
+            idat_lens[0] >= 128 * 128 * 8,
+            "首个 IDAT 块应承载完整像素数据: {:?}",
+            idat_lens
+        );
+        if let Some(&tail) = idat_lens.get(1) {
+            assert!(tail <= 16, "收尾 IDAT 块应仅含 zlib footer: {:?}", idat_lens);
         }
     }
 }

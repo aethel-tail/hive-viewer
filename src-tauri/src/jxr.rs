@@ -8,22 +8,22 @@
 use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::hash::{Hash, Hasher};
-use std::io::{BufWriter, Write};
+use std::io::{BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use image::codecs::png::PngEncoder;
-use image::{DynamicImage, ImageBuffer, ImageEncoder, Rgba, RgbaImage};
+use image::{DynamicImage, ImageBuffer, Rgba, RgbaImage};
 type Rgba16Image = ImageBuffer<Rgba<u16>, Vec<u16>>;
 use serde::Serialize;
 use windows::core::{Interface, GUID, PCWSTR};
 use windows::Win32::Foundation::{GENERIC_READ, RPC_E_CHANGED_MODE};
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_WICPixelFormat32bppBGRA, GUID_WICPixelFormat32bppRGBA,
-    GUID_WICPixelFormat64bppRGBAHalf, IWICBitmapFrameDecode, IWICBitmapSource, IWICImagingFactory,
-    IWICPalette, WICBitmapDitherTypeNone, WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnLoad,
+    GUID_WICPixelFormat64bppRGBAHalf, IWICBitmapFrameDecode, IWICBitmapSource,
+    IWICBitmapSourceTransform, IWICImagingFactory, IWICPalette, WICBitmapDitherTypeNone,
+    WICBitmapPaletteTypeCustom, WICBitmapTransformRotate0, WICDecodeMetadataCacheOnLoad,
 };
 use windows::Win32::System::Com::StructuredStorage::{
     PropVariantClear, PropVariantToUInt16, PROPVARIANT,
@@ -34,6 +34,10 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::Variant::VT_UI2;
 
 const CACHE_LIMIT: usize = 12;
+const PREVIEW_MIN_FULL_PIXELS: u64 = 2_000_000;
+const PREVIEW_MIN_LONG_EDGE: u32 = 320;
+const PQ16_CACHE_MAX_ENTRIES: usize = 2;
+const PQ16_CACHE_MAX_BYTES: usize = 128 * 1024 * 1024;
 const DISK_CACHE_MAX_FILES: usize = 16;
 const DISK_CACHE_MAX_BYTES: u64 = 512 * 1024 * 1024;
 /// 解码/色调映射算法版本：变更后旧磁盘缓存文件名不再命中，无需删除用户旧缓存。
@@ -45,6 +49,7 @@ pub struct JxrDisplay {
     pub path: String,
     pub width: u32,
     pub height: u32,
+    pub provisional: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -58,9 +63,18 @@ struct SourceStamp {
 struct CacheEntry {
     stamp: SourceStamp,
     display: JxrDisplay,
+    is_hdr: bool,
+}
+
+#[derive(Clone)]
+struct PreviewCacheEntry {
+    stamp: SourceStamp,
+    display: JxrDisplay,
 }
 
 static DISPLAY_CACHE: Mutex<VecDeque<CacheEntry>> = Mutex::new(VecDeque::new());
+static PREVIEW_CACHE: Mutex<VecDeque<PreviewCacheEntry>> = Mutex::new(VecDeque::new());
+static PQ16_CACHE: Mutex<VecDeque<(SourceStamp, Arc<Rgba16Image>)>> = Mutex::new(VecDeque::new());
 static INFLIGHT_LOCKS: LazyLock<Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
@@ -91,16 +105,128 @@ fn acquire_path_lock(path: &Path) -> Arc<Mutex<()>> {
     lock
 }
 
-fn lookup_display_cache(stamp: &SourceStamp) -> Option<JxrDisplay> {
+fn rgba16_bytes(img: &Rgba16Image) -> usize {
+    img.as_raw().len().saturating_mul(std::mem::size_of::<u16>())
+}
+
+fn pq16_cache_get(stamp: &SourceStamp) -> Option<Arc<Rgba16Image>> {
+    let mut cache = PQ16_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let idx = cache.iter().position(|(s, _)| s == stamp)?;
+    let entry = cache.remove(idx).expect("index checked");
+    let img = Arc::clone(&entry.1);
+    cache.push_front(entry);
+    Some(img)
+}
+
+fn pq16_cache_put_with_limits(
+    cache: &mut VecDeque<(SourceStamp, Arc<Rgba16Image>)>,
+    stamp: SourceStamp,
+    img: Arc<Rgba16Image>,
+    max_entries: usize,
+    max_bytes: usize,
+) {
+    if rgba16_bytes(&img) > max_bytes {
+        return;
+    }
+    cache.retain(|(s, _)| s != &stamp);
+    cache.push_front((stamp, img));
+    while cache.len() > max_entries
+        || cache
+            .iter()
+            .map(|(_, entry)| rgba16_bytes(entry))
+            .fold(0usize, usize::saturating_add)
+            > max_bytes
+    {
+        cache.pop_back();
+    }
+}
+
+fn pq16_cache_put(stamp: SourceStamp, img: Arc<Rgba16Image>) {
+    let mut cache = PQ16_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    pq16_cache_put_with_limits(
+        &mut cache,
+        stamp,
+        img,
+        PQ16_CACHE_MAX_ENTRIES,
+        PQ16_CACHE_MAX_BYTES,
+    );
+}
+
+/// 仅读 PNG 头元数据，不解码像素，用于跨重启复用磁盘缓存并判断 HDR。
+fn read_cached_png_meta(path: &Path) -> Option<(u32, u32, bool)> {
+    let file = fs::File::open(path).ok()?;
+    let reader = png::Decoder::new(BufReader::new(file)).read_info().ok()?;
+    let info = reader.info();
+    if info.width == 0 || info.height == 0 {
+        return None;
+    }
+    let is_hdr = info.bit_depth == png::BitDepth::Sixteen
+        || info.coding_independent_code_points.is_some();
+    Some((info.width, info.height, is_hdr))
+}
+
+fn lookup_display_cache_entry(stamp: &SourceStamp) -> Option<(JxrDisplay, bool)> {
+    {
+        let mut cache = DISPLAY_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(idx) = cache.iter().position(|e| e.stamp == *stamp) {
+            let entry = cache.remove(idx).expect("index checked");
+            if Path::new(&entry.display.path).is_file() {
+                let result = (entry.display.clone(), entry.is_hdr);
+                cache.push_front(entry);
+                return Some(result);
+            }
+        }
+    }
+
+    let disk_path = std::env::temp_dir()
+        .join("hive-jxr-cache")
+        .join(cache_file_name(stamp, CACHE_VERSION));
+    if !disk_path.is_file() {
+        return None;
+    }
+    let (width, height, is_hdr) = read_cached_png_meta(&disk_path)?;
+    let display = JxrDisplay {
+        path: disk_path.to_string_lossy().to_string(),
+        width,
+        height,
+        provisional: false,
+    };
     let mut cache = DISPLAY_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    cache.retain(|e| e.stamp != *stamp);
+    cache.push_front(CacheEntry {
+        stamp: stamp.clone(),
+        display: display.clone(),
+        is_hdr,
+    });
+    cache.truncate(CACHE_LIMIT);
+    Some((display, is_hdr))
+}
+
+fn lookup_display_cache(stamp: &SourceStamp) -> Option<JxrDisplay> {
+    lookup_display_cache_entry(stamp).map(|(display, _)| display)
+}
+
+fn lookup_preview_cache(stamp: &SourceStamp) -> Option<JxrDisplay> {
+    let mut cache = PREVIEW_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     let idx = cache.iter().position(|e| e.stamp == *stamp)?;
     let entry = cache.remove(idx).expect("index checked");
     if Path::new(&entry.display.path).is_file() {
-        let display = entry.display.clone();
+        let result = entry.display.clone();
         cache.push_front(entry);
-        return Some(display);
+        Some(result)
+    } else {
+        None
     }
-    None
+}
+
+fn insert_preview_cache(stamp: SourceStamp, display: &JxrDisplay) {
+    let mut cache = PREVIEW_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    cache.retain(|e| e.stamp != stamp);
+    cache.push_front(PreviewCacheEntry {
+        stamp,
+        display: display.clone(),
+    });
+    cache.truncate(CACHE_LIMIT);
 }
 
 pub fn is_jxr(path: &Path) -> bool {
@@ -243,21 +369,27 @@ fn half_straight_rgba_to_pq16(raw: &[u8], width: u32, height: u32) -> Result<Rgb
     if raw.len() != pixel_count.saturating_mul(8) {
         return Err("JPEG XR 半精度像素缓冲长度不符".to_string());
     }
+    let sample_count = pixel_count
+        .checked_mul(4)
+        .ok_or_else(|| "JPEG XR 像素样本数溢出".to_string())?;
     let mut out = Vec::new();
-    out.try_reserve_exact(pixel_count.saturating_mul(4))
+    out.try_reserve_exact(sample_count)
         .map_err(|_| "分配 JXR PQ16 像素缓冲失败".to_string())?;
+    out.resize(sample_count, 0);
     let pq_lut = &*HALF_TO_PQ16_LUT;
-    for px in raw.chunks_exact(8) {
+    for (px, dst) in raw.chunks_exact(8).zip(out.chunks_exact_mut(4)) {
         let r = u16::from_le_bytes([px[0], px[1]]);
         let g = u16::from_le_bytes([px[2], px[3]]);
         let b = u16::from_le_bytes([px[4], px[5]]);
-        let a = half_to_f32(u16::from_le_bytes([px[6], px[7]]));
-        out.extend_from_slice(&[
-            pq_lut[r as usize],
-            pq_lut[g as usize],
-            pq_lut[b as usize],
-            alpha_to_u16(a),
-        ]);
+        let a_bits = u16::from_le_bytes([px[6], px[7]]);
+        dst[0] = pq_lut[r as usize];
+        dst[1] = pq_lut[g as usize];
+        dst[2] = pq_lut[b as usize];
+        dst[3] = if a_bits == 0x3C00 {
+            u16::MAX
+        } else {
+            alpha_to_u16(half_to_f32(a_bits))
+        };
     }
     Rgba16Image::from_raw(width, height, out).ok_or_else(|| "JXR PQ16 图像尺寸不符".to_string())
 }
@@ -441,32 +573,74 @@ fn cache_file_name(stamp: &SourceStamp, version: u32) -> String {
     format!("jxr_{:016x}.png", cache_hash(stamp, version))
 }
 
+fn preview_file_name(stamp: &SourceStamp, version: u32) -> String {
+    format!("jxr_prev_{:016x}.png", cache_hash(stamp, version))
+}
+
+fn oriented_dims(width: u32, height: u32, orientation: u32) -> (u32, u32) {
+    if matches!(orientation, 5..=8) {
+        (height, width)
+    } else {
+        (width, height)
+    }
+}
+
 fn encode_rgba8_png_to_vec(img: &RgbaImage) -> Result<Vec<u8>, String> {
+    let row_bytes = (img.width() as usize)
+        .checked_mul(4)
+        .ok_or_else(|| "JXR RGBA8 行字节数溢出".to_string())?;
     let mut bytes = Vec::new();
-    PngEncoder::new(&mut bytes)
-        .write_image(
-            img.as_raw(),
-            img.width(),
-            img.height(),
-            image::ColorType::Rgba8.into(),
-        )
-        .map_err(|e| format!("编码 JXR RGBA8 PNG 失败: {}", e))?;
+    if let Some(est_cap) = row_bytes
+        .checked_add(1)
+        .and_then(|stride| stride.checked_mul(img.height() as usize))
+        .and_then(|pixels| pixels.checked_add(65_536))
+    {
+        bytes
+            .try_reserve_exact(est_cap)
+            .map_err(|_| format!("分配 JXR RGBA8 PNG 输出缓冲失败（{} 字节）", est_cap))?;
+    }
+    {
+        let mut encoder = png::Encoder::new(&mut bytes, img.width(), img.height());
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        // 仅用于 %TEMP% 显示缓存：禁用 deflate 与自适应滤波，减少纯 Rust 编码开销。
+        encoder.set_compression(png::Compression::NoCompression);
+        let mut writer = encoder
+            .write_header()
+            .map_err(|e| format!("写 JXR RGBA8 PNG 头失败: {}", e))?;
+        let mut stream = writer
+            .stream_writer_with_size(1024 * 1024)
+            .map_err(|e| format!("创建 JXR RGBA8 PNG 像素流失败: {}", e))?;
+        stream
+            .write_all(img.as_raw())
+            .map_err(|e| format!("编码 JXR RGBA8 PNG 失败: {}", e))?;
+        stream
+            .finish()
+            .map_err(|e| format!("结束 JXR RGBA8 PNG 像素流失败: {}", e))?;
+        writer
+            .finish()
+            .map_err(|e| format!("收尾 JXR RGBA8 PNG 失败: {}", e))?;
+    }
     Ok(bytes)
 }
 
-fn write_display_png_bytes(
+fn write_cached_png_bytes(
     bytes: &[u8],
     width: u32,
     height: u32,
     stamp: &SourceStamp,
+    file_name: &str,
+    tmp_prefix: &str,
+    provisional: bool,
 ) -> Result<JxrDisplay, String> {
     static WRITE_SEQ: AtomicU32 = AtomicU32::new(0);
     let dir = std::env::temp_dir().join("hive-jxr-cache");
     fs::create_dir_all(&dir).map_err(|e| format!("创建 JXR 缓存目录失败: {}", e))?;
     let hash = cache_hash(stamp, CACHE_VERSION);
-    let out = dir.join(cache_file_name(stamp, CACHE_VERSION));
+    let out = dir.join(file_name);
     let tmp = dir.join(format!(
-        "jxr_{:016x}_{}_{}.tmp.png",
+        "{}_{:016x}_{}_{}.tmp.png",
+        tmp_prefix,
         hash,
         std::process::id(),
         WRITE_SEQ.fetch_add(1, Ordering::Relaxed)
@@ -496,7 +670,25 @@ fn write_display_png_bytes(
         path: out.to_string_lossy().to_string(),
         width,
         height,
+        provisional,
     })
+}
+
+fn write_display_png_bytes(
+    bytes: &[u8],
+    width: u32,
+    height: u32,
+    stamp: &SourceStamp,
+) -> Result<JxrDisplay, String> {
+    write_cached_png_bytes(
+        bytes,
+        width,
+        height,
+        stamp,
+        &cache_file_name(stamp, CACHE_VERSION),
+        "jxr",
+        false,
+    )
 }
 
 fn prune_disk_cache(dir: &Path, keep: &Path) {
@@ -522,7 +714,7 @@ fn prune_disk_cache(dir: &Path, keep: &Path) {
 
 fn prepare_display_cached<F>(path: &str, encode: F) -> Result<JxrDisplay, String>
 where
-    F: FnOnce(&str) -> Result<(u32, u32, Vec<u8>), String>,
+    F: FnOnce(&str, &SourceStamp) -> Result<(u32, u32, bool, Vec<u8>), String>,
 {
     let stamp = source_stamp(Path::new(path))?;
     if let Some(display) = lookup_display_cache(&stamp) {
@@ -535,20 +727,20 @@ where
         return Ok(display);
     }
 
-    let (width, height, bytes) = encode(path)?;
+    let (width, height, is_hdr, bytes) = encode(path, &stamp)?;
     if width == 0 || height == 0 {
         return Err("JXR 解码结果为空尺寸".to_string());
     }
     let display = write_display_png_bytes(&bytes, width, height, &stamp)?;
 
-    if let Ok(mut cache) = DISPLAY_CACHE.lock() {
-        cache.retain(|e| e.stamp != stamp);
-        cache.push_front(CacheEntry {
-            stamp,
-            display: display.clone(),
-        });
-        cache.truncate(CACHE_LIMIT);
-    }
+    let mut cache = DISPLAY_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    cache.retain(|e| e.stamp != stamp);
+    cache.push_front(CacheEntry {
+        stamp,
+        display: display.clone(),
+        is_hdr,
+    });
+    cache.truncate(CACHE_LIMIT);
     Ok(display)
 }
 
@@ -569,38 +761,99 @@ pub fn read_dims(path: &str) -> Result<(u32, u32), String> {
     })
 }
 
+/// 仅供 HQ 分类探测：若为 HDR JXR 返回定向后的显示尺寸，SDR 返回 None。
+pub(crate) fn probe_hdr_dims_for_hq(path: &str) -> Result<Option<(u32, u32)>, String> {
+    let p = Path::new(path);
+    let stamp = source_stamp(p)?;
+    if let Some((display, is_hdr)) = lookup_display_cache_entry(&stamp) {
+        return Ok(is_hdr.then_some((display.width, display.height)));
+    }
+    with_wic_frame(p, |_, frame, width, height, source_format| {
+        if route_for_pixel_format(source_format) != JxrPixelRoute::HdrHalfFloatToneMap {
+            return Ok(None);
+        }
+        let orientation = wic_orientation(frame);
+        Ok(Some(if matches!(orientation, 5..=8) {
+            (height, width)
+        } else {
+            (width, height)
+        }))
+    })
+}
+
+fn decode_hdr_frame_to_pq16(
+    frame: &IWICBitmapFrameDecode,
+    width: u32,
+    height: u32,
+    orientation: u32,
+) -> Result<Arc<Rgba16Image>, String> {
+    let (stride, raw_len) = pixel_buffer_len(width, height, 8)?;
+    let mut raw = alloc_pixel_buffer(raw_len, "JPEG XR 半精度像素")?;
+    unsafe { frame.CopyPixels(std::ptr::null(), stride, &mut raw) }
+        .map_err(|e| format!("WIC 读取 HDR JPEG XR 半精度像素失败: {e}"))?;
+    let pq = half_straight_rgba_to_pq16(&raw, width, height)?;
+    let dyn_img = DynamicImage::ImageRgba16(pq);
+    let oriented = crate::orientation_transform(&dyn_img, orientation).unwrap_or(dyn_img);
+    Ok(Arc::new(oriented.into_rgba16()))
+}
+
+/// 仅供 HQ 缩放直接取用定向后的 PQ16 缓冲（优先命中内存缓存，避免磁盘 PNG 回读）。
+pub(crate) fn decode_hdr_pq16_for_hq(path: &Path) -> Result<Option<Arc<Rgba16Image>>, String> {
+    let stamp = source_stamp(path)?;
+    if let Some(img) = pq16_cache_get(&stamp) {
+        return Ok(Some(img));
+    }
+    let decoded = with_wic_frame(path, |_, frame, width, height, source_format| {
+        if route_for_pixel_format(source_format) != JxrPixelRoute::HdrHalfFloatToneMap {
+            return Ok(None);
+        }
+        let orientation = wic_orientation(frame);
+        decode_hdr_frame_to_pq16(frame, width, height, orientation).map(Some)
+    })?;
+    if let Some(img) = &decoded {
+        pq16_cache_put(stamp, Arc::clone(img));
+    }
+    Ok(decoded)
+}
+
 #[cfg(test)]
 fn prepare_display_with<F>(path: &str, decode: F) -> Result<JxrDisplay, String>
 where
     F: FnOnce(&str) -> Result<DynamicImage, String>,
 {
-    prepare_display_cached(path, |path| {
+    prepare_display_cached(path, |path, _| {
         let rgba = decode(path)?.into_rgba8();
         let bytes = encode_rgba8_png_to_vec(&rgba)?;
-        Ok((rgba.width(), rgba.height(), bytes))
+        Ok((rgba.width(), rgba.height(), false, bytes))
     })
 }
 
-fn encode_jxr_display_png(path: &str) -> Result<(u32, u32, Vec<u8>), String> {
+fn encode_jxr_display_png_from_pq16(
+    oriented: &Rgba16Image,
+) -> Result<(u32, u32, bool, Vec<u8>), String> {
+    let (out_w, out_h) = (oriented.width(), oriented.height());
+    let mut meta = crate::hq::PngColorMeta::default();
+    meta.cicp = Some(crate::hq::make_cicp(1, 16));
+    let bytes = crate::hq::encode_png16_to_vec(oriented, &meta)?;
+    Ok((out_w, out_h, true, bytes))
+}
+
+fn encode_jxr_display_png(
+    path: &str,
+    stamp: &SourceStamp,
+) -> Result<(u32, u32, bool, Vec<u8>), String> {
+    // 优先复用 prepare_hq 等已解码的 PQ16 缓冲，跳过 wmphoto.dll 全分辨率重解码。
+    if let Some(oriented) = pq16_cache_get(stamp) {
+        return encode_jxr_display_png_from_pq16(&oriented);
+    }
     with_wic_frame(
         Path::new(path),
         |factory, frame, width, height, source_format| {
             let orientation = wic_orientation(frame);
             if route_for_pixel_format(source_format) == JxrPixelRoute::HdrHalfFloatToneMap {
-                let (stride, raw_len) = pixel_buffer_len(width, height, 8)?;
-                let mut raw = alloc_pixel_buffer(raw_len, "JPEG XR 半精度像素")?;
-                unsafe { frame.CopyPixels(std::ptr::null(), stride, &mut raw) }
-                    .map_err(|e| format!("WIC 读取 HDR JPEG XR 半精度像素失败: {e}"))?;
-                let pq = half_straight_rgba_to_pq16(&raw, width, height)?;
-                let dyn_img = DynamicImage::ImageRgba16(pq);
-                let oriented =
-                    crate::orientation_transform(&dyn_img, orientation).unwrap_or(dyn_img);
-                let mut meta = crate::hq::PngColorMeta::default();
-                meta.cicp = Some(crate::hq::make_cicp(1, 16));
-                let oriented = oriented.into_rgba16();
-                let (out_w, out_h) = (oriented.width(), oriented.height());
-                let bytes = crate::hq::encode_png16_to_vec(&oriented, &meta)?;
-                return Ok((out_w, out_h, bytes));
+                let oriented = decode_hdr_frame_to_pq16(frame, width, height, orientation)?;
+                pq16_cache_put(stamp.clone(), Arc::clone(&oriented));
+                return encode_jxr_display_png_from_pq16(&oriented);
             }
 
             let source: IWICBitmapSource = frame
@@ -614,15 +867,135 @@ fn encode_jxr_display_png(path: &str) -> Result<(u32, u32, Vec<u8>), String> {
             Ok((
                 out_w,
                 out_h,
+                false,
                 encode_rgba8_png_to_vec(&oriented.into_rgba8())?,
             ))
         },
     )
 }
 
-/// 主查看器的 JXR 显示准备：HDR 输出 BT.709 PQ16 PNG，SDR 输出 RGBA8 PNG。
+/// 主查看器的 JXR 显示准备：HDR 输出 BT.709 PQ16 PNG，SDR 输出 RGBA8 PNG（均为全分辨率）。
 pub fn prepare_display(path: &str) -> Result<JxrDisplay, String> {
     prepare_display_cached(path, encode_jxr_display_png)
+}
+
+/// 主查看器快速首帧准备：大图 HDR 优先经 IWICBitmapSourceTransform 解码 ~1/4 分辨率 PQ16 预览，
+/// 返回的 width/height 仍为全分辨率定向尺寸且 provisional=true；不适用或失败时回退 `prepare_display`。
+pub fn prepare_display_fast(path: &str) -> Result<JxrDisplay, String> {
+    let stamp = source_stamp(Path::new(path))?;
+    if let Some(display) = lookup_display_cache(&stamp) {
+        return Ok(display);
+    }
+    if let Some(display) = lookup_preview_cache(&stamp) {
+        return Ok(display);
+    }
+
+    let preview_result = {
+        let path_lock = acquire_path_lock(&stamp.path);
+        let _inflight = path_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(display) = lookup_display_cache(&stamp) {
+            return Ok(display);
+        }
+        if let Some(display) = lookup_preview_cache(&stamp) {
+            return Ok(display);
+        }
+
+        let prev_file_name = preview_file_name(&stamp, CACHE_VERSION);
+        let prev_disk_path = std::env::temp_dir()
+            .join("hive-jxr-cache")
+            .join(&prev_file_name);
+        if prev_disk_path.is_file() && read_cached_png_meta(&prev_disk_path).is_some() {
+            let (full_w, full_h) = read_dims(path)?;
+            let display = JxrDisplay {
+                path: prev_disk_path.to_string_lossy().to_string(),
+                width: full_w,
+                height: full_h,
+                provisional: true,
+            };
+            insert_preview_cache(stamp, &display);
+            return Ok(display);
+        }
+
+        let decoded = with_wic_frame(
+            Path::new(path),
+            |_, frame, width, height, source_format| {
+                if route_for_pixel_format(source_format) != JxrPixelRoute::HdrHalfFloatToneMap
+                    || (width as u64).saturating_mul(height as u64) <= PREVIEW_MIN_FULL_PIXELS
+                {
+                    return Ok(None);
+                }
+                let Ok(xform) = frame.cast::<IWICBitmapSourceTransform>() else {
+                    return Ok(None);
+                };
+                let (mut pw, mut ph) = ((width / 4).max(1), (height / 4).max(1));
+                if unsafe { xform.GetClosestSize(&mut pw, &mut ph) }.is_err() {
+                    return Ok(None);
+                }
+                if pw == 0
+                    || ph == 0
+                    || pw >= width
+                    || ph >= height
+                    || pw.max(ph) < PREVIEW_MIN_LONG_EDGE
+                {
+                    return Ok(None);
+                }
+                let mut dst_fmt = GUID_WICPixelFormat64bppRGBAHalf;
+                if unsafe { xform.GetClosestPixelFormat(&mut dst_fmt) }.is_err()
+                    || dst_fmt != GUID_WICPixelFormat64bppRGBAHalf
+                {
+                    return Ok(None);
+                }
+                let (stride, raw_len) = pixel_buffer_len(pw, ph, 8)?;
+                let mut raw = alloc_pixel_buffer(raw_len, "JPEG XR 预览半精度像素")?;
+                if unsafe {
+                    xform.CopyPixels(
+                        std::ptr::null(),
+                        pw,
+                        ph,
+                        &dst_fmt,
+                        WICBitmapTransformRotate0,
+                        stride,
+                        &mut raw,
+                    )
+                }
+                .is_err()
+                {
+                    return Ok(None);
+                }
+                let pq = half_straight_rgba_to_pq16(&raw, pw, ph)?;
+                let orientation = wic_orientation(frame);
+                let dyn_img = DynamicImage::ImageRgba16(pq);
+                let oriented =
+                    crate::orientation_transform(&dyn_img, orientation).unwrap_or(dyn_img);
+                let oriented_rgba16 = oriented.into_rgba16();
+                let (_, _, _, bytes) = encode_jxr_display_png_from_pq16(&oriented_rgba16)?;
+                let (full_w, full_h) = oriented_dims(width, height, orientation);
+                Ok(Some((full_w, full_h, bytes)))
+            },
+        )?;
+
+        if let Some((full_w, full_h, bytes)) = decoded {
+            let display = write_cached_png_bytes(
+                &bytes,
+                full_w,
+                full_h,
+                &stamp,
+                &prev_file_name,
+                "jxr_prev",
+                true,
+            )?;
+            insert_preview_cache(stamp, &display);
+            Some(display)
+        } else {
+            None
+        }
+    };
+
+    match preview_result {
+        Some(display) => Ok(display),
+        // 先释放 path_lock 再回退 prepare_display，避免同路径锁重入死锁。
+        None => prepare_display(path),
+    }
 }
 
 #[cfg(test)]
@@ -708,6 +1081,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!((first.width, first.height), (4, 3));
+        assert!(!first.provisional);
         let cached_png = image::open(&first.path).unwrap().to_rgba8();
         assert_eq!(cached_png.get_pixel(0, 0).0, [200, 10, 20, 128]);
 
@@ -778,10 +1152,10 @@ mod tests {
                 let png_bytes = Arc::clone(&png_bytes);
                 std::thread::spawn(move || {
                     barrier.wait();
-                    prepare_display_cached(&path, |_| {
+                    prepare_display_cached(&path, |_, _| {
                         calls.fetch_add(1, AtomicOrdering::SeqCst);
                         std::thread::sleep(std::time::Duration::from_millis(50));
-                        Ok((2, 3, (*png_bytes).clone()))
+                        Ok((2, 3, false, (*png_bytes).clone()))
                     })
                 })
             })
@@ -814,6 +1188,76 @@ mod tests {
         assert_ne!(
             cache_hash(&stamp, CACHE_VERSION),
             cache_hash(&stamp, CACHE_VERSION + 1)
+        );
+    }
+
+    #[test]
+    fn preview_and_full_cache_keys_are_separated_and_provisional_serializes() {
+        let stamp = SourceStamp {
+            path: PathBuf::from("C:\\sample.jxr"),
+            len: 999,
+            mtime_nanos: 12345,
+        };
+        let full_name = cache_file_name(&stamp, CACHE_VERSION);
+        let prev_name = preview_file_name(&stamp, CACHE_VERSION);
+        assert!(full_name.starts_with("jxr_"));
+        assert!(!full_name.starts_with("jxr_prev_"));
+        assert!(prev_name.starts_with("jxr_prev_"));
+        assert_ne!(full_name, prev_name);
+        let expected_hash = format!("{:016x}.png", cache_hash(&stamp, CACHE_VERSION));
+        assert_eq!(full_name, format!("jxr_{expected_hash}"));
+        assert_eq!(prev_name, format!("jxr_prev_{expected_hash}"));
+
+        let display = JxrDisplay {
+            path: "C:\\prev.png".to_string(),
+            width: 3840,
+            height: 2160,
+            provisional: true,
+        };
+        let json = serde_json::to_value(&display).unwrap();
+        assert_eq!(json["provisional"], serde_json::json!(true));
+    }
+
+    #[test]
+    fn encode_jxr_display_png_reuses_pq16_cache() {
+        // 使用无效文件内容，确保命中 PQ16_CACHE 时完全跳过 WIC 解码。
+        let file = temp_jxr("pq16-reuse", b"not a valid jxr bitstream");
+        let path = file.0.to_string_lossy().to_string();
+        let stamp = source_stamp(&file.0).unwrap();
+        let expected = Rgba16Image::from_pixel(3, 2, Rgba([41_000, 22_000, 11_000, u16::MAX]));
+        pq16_cache_put(stamp.clone(), Arc::new(expected.clone()));
+        let result = encode_jxr_display_png(&path, &stamp);
+        PQ16_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(s, _)| s != &stamp);
+        let (w, h, is_hdr, bytes) = result.expect("命中 PQ16_CACHE 时应直接编码返回");
+        assert_eq!((w, h, is_hdr), (3, 2, true));
+
+        let mut reader = png::Decoder::new(std::io::Cursor::new(&bytes))
+            .read_info()
+            .unwrap();
+        assert_eq!(reader.info().bit_depth, png::BitDepth::Sixteen);
+        let cicp = reader
+            .info()
+            .coding_independent_code_points
+            .expect("应写入 cICP");
+        assert_eq!((cicp.color_primaries, cicp.transfer_function), (1, 16));
+        let mut buf = vec![0u8; reader.output_buffer_size().unwrap()];
+        let out = reader.next_frame(&mut buf).unwrap();
+        buf.truncate(out.buffer_size());
+        assert_eq!(
+            [buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7]],
+            [
+                41_000u16.to_be_bytes()[0],
+                41_000u16.to_be_bytes()[1],
+                22_000u16.to_be_bytes()[0],
+                22_000u16.to_be_bytes()[1],
+                11_000u16.to_be_bytes()[0],
+                11_000u16.to_be_bytes()[1],
+                u16::MAX.to_be_bytes()[0],
+                u16::MAX.to_be_bytes()[1],
+            ]
         );
     }
 
@@ -868,6 +1312,154 @@ mod tests {
             route_for_pixel_format(&GUID_WICPixelFormat32bppRGBA),
             JxrPixelRoute::Standard32Bpp
         );
+    }
+
+    #[test]
+    fn disk_cache_reused_after_memory_clear_and_corrupt_file_self_heals() {
+        let sdr_file = temp_jxr("disk-reuse-sdr", b"sdr-source-bytes");
+        let sdr_path = sdr_file.0.to_string_lossy().to_string();
+        let sdr_stamp = source_stamp(&sdr_file.0).unwrap();
+        let sdr_png = encode_rgba8_png_to_vec(&RgbaImage::from_pixel(
+            5,
+            4,
+            image::Rgba([12, 34, 56, 255]),
+        ))
+        .unwrap();
+        let first_sdr = prepare_display_cached(&sdr_path, |_, _| Ok((5, 4, false, sdr_png.clone())))
+            .unwrap();
+        let _cleanup_sdr = TempFile(PathBuf::from(&first_sdr.path));
+
+        // 仅移除本测试条目，模拟应用重启后内存缓存清空。
+        DISPLAY_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|e| e.stamp != sdr_stamp);
+        let reused_sdr = prepare_display_cached(&sdr_path, |_, _| {
+            panic!("有效 SDR 磁盘缓存应直接复用，不应重新编码")
+        })
+        .unwrap();
+        assert_eq!(reused_sdr, first_sdr);
+        let (entry_sdr, is_hdr_sdr) = lookup_display_cache_entry(&sdr_stamp).unwrap();
+        assert_eq!(entry_sdr, first_sdr);
+        assert!(!is_hdr_sdr);
+
+        let hdr_file = temp_jxr("disk-reuse-hdr", b"hdr-source-bytes");
+        let hdr_path = hdr_file.0.to_string_lossy().to_string();
+        let hdr_stamp = source_stamp(&hdr_file.0).unwrap();
+        let hdr_img = Rgba16Image::from_pixel(3, 2, Rgba([40_000, 20_000, 10_000, u16::MAX]));
+        let mut hdr_meta = crate::hq::PngColorMeta::default();
+        hdr_meta.cicp = Some(crate::hq::make_cicp(1, 16));
+        let hdr_png = crate::hq::encode_png16_to_vec(&hdr_img, &hdr_meta).unwrap();
+        let first_hdr = prepare_display_cached(&hdr_path, |_, _| Ok((3, 2, true, hdr_png.clone())))
+            .unwrap();
+        let _cleanup_hdr = TempFile(PathBuf::from(&first_hdr.path));
+
+        DISPLAY_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|e| e.stamp != hdr_stamp);
+        let reused_hdr = prepare_display_cached(&hdr_path, |_, _| {
+            panic!("有效 HDR 磁盘缓存应直接复用，不应重新编码")
+        })
+        .unwrap();
+        assert_eq!(reused_hdr, first_hdr);
+        let (entry_hdr, is_hdr_hdr) = lookup_display_cache_entry(&hdr_stamp).unwrap();
+        assert_eq!(entry_hdr, first_hdr);
+        assert!(is_hdr_hdr);
+
+        // 损坏/截断的磁盘缓存应自愈合触发重编码。
+        fs::write(&first_sdr.path, b"corrupt-png").unwrap();
+        DISPLAY_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|e| e.stamp != sdr_stamp);
+        let rebuilt_png = encode_rgba8_png_to_vec(&RgbaImage::from_pixel(
+            7,
+            6,
+            image::Rgba([90, 80, 70, 255]),
+        ))
+        .unwrap();
+        let mut reencoded = false;
+        let rebuilt = prepare_display_cached(&sdr_path, |_, _| {
+            reencoded = true;
+            Ok((7, 6, false, rebuilt_png.clone()))
+        })
+        .unwrap();
+        assert!(reencoded, "损坏的磁盘缓存应触发重编码");
+        assert_eq!((rebuilt.width, rebuilt.height), (7, 6));
+        assert_eq!(read_cached_png_meta(Path::new(&rebuilt.path)), Some((7, 6, false)));
+    }
+
+    #[test]
+    fn half_straight_rgba_to_pq16_handles_alpha_fast_path_and_edge_cases() {
+        let cases: &[(u16, u16)] = &[
+            (0x3C00, u16::MAX),             // 1.0 快速路径
+            (0x0000, 0),                    // 0.0
+            (0x3800, alpha_to_u16(0.5)),    // 0.5
+            (0x7E00, 0),                    // NaN
+            (0x7C00, u16::MAX),             // +Inf
+            (0xFC00, 0),                    // -Inf
+            (0x4000, u16::MAX),             // 2.0 (越界上界)
+            (0xBC00, 0),                    // -1.0 (越界下界)
+        ];
+        let mut raw = Vec::with_capacity(cases.len() * 8);
+        for &(a_bits, _) in cases {
+            for half in [0x3800u16, 0x3C00, 0x4A40] {
+                raw.extend_from_slice(&half.to_le_bytes());
+            }
+            raw.extend_from_slice(&a_bits.to_le_bytes());
+        }
+        let img = half_straight_rgba_to_pq16(&raw, cases.len() as u32, 1).unwrap();
+        for (i, &(a_bits, expected_a)) in cases.iter().enumerate() {
+            let px = img.get_pixel(i as u32, 0).0;
+            assert_eq!(px[3], expected_a, "alpha bits={a_bits:#06x}");
+            assert!((pq_u16_to_nits(px[0]) - 40.0).abs() < 0.1);
+            assert!((pq_u16_to_nits(px[1]) - 80.0).abs() < 0.1);
+            assert!((pq_u16_to_nits(px[2]) - 1000.0).abs() < 0.1);
+        }
+    }
+
+    #[test]
+    fn pq16_cache_hits_and_evicts_by_entry_and_byte_limits() {
+        let make_stamp = |id: u64| SourceStamp {
+            path: PathBuf::from(format!("__pq16_test_{}_{}", std::process::id(), id)),
+            len: 1,
+            mtime_nanos: id as u128,
+        };
+        let img_1x1 = Arc::new(Rgba16Image::from_pixel(1, 1, Rgba([1, 2, 3, u16::MAX]))); // 8B
+        let img_2x2 = Arc::new(Rgba16Image::from_pixel(2, 2, Rgba([4, 5, 6, u16::MAX]))); // 32B
+        let img_3x2 = Arc::new(Rgba16Image::from_pixel(3, 2, Rgba([7, 8, 9, u16::MAX]))); // 48B
+
+        // 全局缓存命中与 MRU 提升验证
+        let s1 = make_stamp(1);
+        pq16_cache_put(s1.clone(), Arc::clone(&img_1x1));
+        let hit = pq16_cache_get(&s1).expect("刚写入的 PQ16 缓存应命中");
+        assert!(Arc::ptr_eq(&hit, &img_1x1));
+        PQ16_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(s, _)| s != &s1);
+
+        // 条目上限淘汰（保留最新 2 项）
+        let mut bounded = VecDeque::new();
+        let (a, b, c) = (make_stamp(10), make_stamp(11), make_stamp(12));
+        pq16_cache_put_with_limits(&mut bounded, a.clone(), Arc::clone(&img_1x1), 2, 1024);
+        pq16_cache_put_with_limits(&mut bounded, b.clone(), Arc::clone(&img_1x1), 2, 1024);
+        pq16_cache_put_with_limits(&mut bounded, c.clone(), Arc::clone(&img_1x1), 2, 1024);
+        assert_eq!(bounded.len(), 2);
+        assert!(!bounded.iter().any(|(s, _)| s == &a));
+        assert!(bounded.iter().any(|(s, _)| s == &b));
+        assert!(bounded.iter().any(|(s, _)| s == &c));
+
+        // 字节上限淘汰（2 个 32B 共 64B 超出 40B，仅留最新项；单张 48B 超限则跳过插入）
+        let mut byte_capped = VecDeque::new();
+        pq16_cache_put_with_limits(&mut byte_capped, a.clone(), Arc::clone(&img_2x2), 4, 40);
+        pq16_cache_put_with_limits(&mut byte_capped, b.clone(), Arc::clone(&img_2x2), 4, 40);
+        assert_eq!(byte_capped.len(), 1);
+        assert_eq!(byte_capped[0].0, b);
+        pq16_cache_put_with_limits(&mut byte_capped, c.clone(), Arc::clone(&img_3x2), 4, 40);
+        assert_eq!(byte_capped.len(), 1);
+        assert_eq!(byte_capped[0].0, b);
     }
 
     /// 仅测试用：旧版"clamp [0,1] + sRGB OETF"直读逻辑，作为错误旧版的裁剪指标对照。

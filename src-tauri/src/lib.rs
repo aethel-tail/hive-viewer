@@ -1205,11 +1205,18 @@ async fn prepare_dng(path: String) -> Result<dng::DngDisplay, String> {
 }
 
 /// 主查看器的 JXR 显示准备：SDR 走 WIC 32bpp PNG，HDR half-float 走 BT.709 PQ 16bit PNG。
+/// `full` 为 false/缺省时大图 HDR 先走快速低分预览，由前端停稳或放大时再升级全分辨率。
 #[tauri::command]
-async fn prepare_jxr(path: String) -> Result<jxr::JxrDisplay, String> {
-    tauri::async_runtime::spawn_blocking(move || jxr::prepare_display(&path))
-        .await
-        .map_err(|e| format!("准备 JXR 显示失败: {}", e))?
+async fn prepare_jxr(path: String, full: Option<bool>) -> Result<jxr::JxrDisplay, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        if full.unwrap_or(false) {
+            jxr::prepare_display(&path)
+        } else {
+            jxr::prepare_display_fast(&path)
+        }
+    })
+    .await
+    .map_err(|e| format!("准备 JXR 显示失败: {}", e))?
 }
 
 #[tauri::command]

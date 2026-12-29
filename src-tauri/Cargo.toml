@@ -68,6 +68,53 @@ windows = { version = "0.62.2", features = [
 [patch.crates-io]
 dav1d = { path = "vendor/dav1d-shim" }
 
+[profile.dev]
+# 开发态保持快速增量编译，同时优化 jxr.rs / hq.rs 等像素循环热路径
+opt-level = 1
+
+# 图像编解码与压缩依赖在开发态同样提到 3，避免 pnpm tauri dev 慢数倍
+[profile.dev.package.rav1e]
+opt-level = 3
+
+[profile.dev.package.re_rav1d]
+opt-level = 3
+
+[profile.dev.package.ravif]
+opt-level = 3
+
+[profile.dev.package.image]
+opt-level = 3
+
+[profile.dev.package.zune-jpeg]
+opt-level = 3
+
+[profile.dev.package.png]
+opt-level = 3
+
+[profile.dev.package.libwebp-sys]
+opt-level = 3
+
+[profile.dev.package.rawler]
+opt-level = 3
+
+[profile.dev.package.fast_image_resize]
+opt-level = 3
+
+[profile.dev.package.miniz_oxide]
+opt-level = 3
+
+[profile.dev.package.flate2]
+opt-level = 3
+
+[profile.dev.package.fdeflate]
+opt-level = 3
+
+[profile.dev.package.crc32fast]
+opt-level = 3
+
+[profile.dev.package.simd-adler32]
+opt-level = 3
+
 # 官方推荐：更小的二进制 + 更快的启动/扫描（Windows Defender 对体积敏感）
 [profile.release]
 codegen-units = 1
@@ -106,4 +153,20 @@ opt-level = 3
 
 # HQ 16bit 重采样热点
 [profile.release.package.fast_image_resize]
+opt-level = 3
+
+# PNG / deflate / 校验和热点（普通 PNG 解码与编码仍经过这些 crate）
+[profile.release.package.miniz_oxide]
+opt-level = 3
+
+[profile.release.package.flate2]
+opt-level = 3
+
+[profile.release.package.fdeflate]
+opt-level = 3
+
+[profile.release.package.crc32fast]
+opt-level = 3
+
+[profile.release.package.simd-adler32]
 opt-level = 3

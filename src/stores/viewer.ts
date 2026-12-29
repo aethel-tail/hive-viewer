@@ -17,7 +17,7 @@ export interface FolderContent {
 
 type ZoomMode = "fit" | "width" | "custom" | "dual-ltr" | "dual-rtl";
 type Size = { w: number; h: number };
-type PreparedDisplayResult = { path: string; width: number; height: number };
+type PreparedDisplayResult = { path: string; width: number; height: number; provisional?: boolean };
 type SlideshowOrder = "loop" | "random";
 type SlideshowEffect = "none" | "flip" | "fade" | "slide";
 type EndReachAction = "loop" | "none" | "ask";
@@ -148,6 +148,16 @@ export const useViewerStore = defineStore("viewer", () => {
   const URI_CACHE_LIMIT = 500;
   const uriCache = new Map<string, string>();
   const sizeCache = reactive<Record<string, Size>>({});
+  const provisionalPaths = new Set<string>();
+
+  function isProvisional(path: string): boolean {
+    return provisionalPaths.has(path);
+  }
+
+  function markFullResolved(path: string, fullUri: string) {
+    setUriCache(path, fullUri);
+    provisionalPaths.delete(path);
+  }
 
   function getUriCache(path: string): string | undefined {
     const uri = uriCache.get(path);
@@ -369,6 +379,13 @@ export const useViewerStore = defineStore("viewer", () => {
       const res = await invoke<PreparedDisplayResult>(prepareCommand, { path });
       const uri = convertFileSrc(res.path);
       const size = { w: res.width, h: res.height };
+      if (prepareCommand === "prepare_jxr") {
+        if (res.provisional) {
+          provisionalPaths.add(path);
+        } else {
+          provisionalPaths.delete(path);
+        }
+      }
       setUriCache(path, uri);
       sizeCache[path] = size;
       return { uri, size };
@@ -505,7 +522,7 @@ export const useViewerStore = defineStore("viewer", () => {
     const gen = cacheGen;
     fetchAndMeasure(path)
       .then(({ uri }) => {
-        if (isDngPath(path) || isJxrPath(path)) {
+        if (isDngPath(path) || (isJxrPath(path) && !provisionalPaths.has(path))) {
           return;
         }
         if (gen !== cacheGen || seq !== loadSeq) {
@@ -624,6 +641,7 @@ export const useViewerStore = defineStore("viewer", () => {
   function clearCaches() {
     cacheGen++;
     uriCache.clear();
+    provisionalPaths.clear();
     for (const k of Object.keys(sizeCache)) {
       delete sizeCache[k];
     }
@@ -635,6 +653,7 @@ export const useViewerStore = defineStore("viewer", () => {
     const removed = new Set(paths);
     for (const path of removed) {
       uriCache.delete(path);
+      provisionalPaths.delete(path);
       delete sizeCache[path];
       warmDecoded.delete(path);
     }
@@ -1381,6 +1400,8 @@ export const useViewerStore = defineStore("viewer", () => {
     isRtl,
     loadImage,
     loadGroup,
+    isProvisional,
+    markFullResolved,
     openFile,
     openFolder,
     openImageByPath,

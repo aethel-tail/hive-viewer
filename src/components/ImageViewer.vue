@@ -15,8 +15,9 @@ const TAURI_AVAILABLE = "__TAURI_INTERNALS__" in window;
 
 type Size = { w: number; h: number };
 
-// 高画质降采样位图：w/h 为 backing 像素尺寸；uri 存在时表示原生缓存图（直接用 <img> 显示）
-type HqBitmap = { w: number; h: number; uri?: string };
+// 高画质降采样位图：w/h 为 backing 像素尺寸；uri 存在时表示原生缓存图（直接用 <img> 显示）；
+// full 为 true 表示已由低分 JXR 预览升级为全分辨率原生图。
+type HqBitmap = { w: number; h: number; uri?: string; full?: boolean; alg?: string };
 
 // 双层交叉缓冲：front 在显示，back 在加载；back 全部 img load 完成后才翻转，
 // 翻转前旧图始终完整可见 → 任何加载耗时不黑屏。翻转后清空 back（释放解码内存）。
@@ -29,6 +30,7 @@ interface Layer {
   got: number;
   panX: number; // 屏幕坐标平移（拖动查看放大后的图片）
   panY: number;
+  provisional: [boolean, boolean]; // 底图是否为低分 JXR 预览（size 仍保持全分辨率）
   hq: [HqBitmap | null, HqBitmap | null]; // 高画质位图（就绪后顶替 <img> 显示）
 }
 
@@ -42,6 +44,7 @@ function emptyLayer(): Layer {
     got: 0,
     panX: 0,
     panY: 0,
+    provisional: [false, false],
     hq: [null, null],
   };
 }
@@ -75,7 +78,12 @@ watch(
     // 尺寸在 loadImage/loadGroup 提交前已由 fetchAndMeasure 测量并缓存，
     // 直接预填 → back 层首次渲染即为适配比例，切换图片无缩放跳变
     const headPath = group.length ? store.files[group[0]]?.path : undefined;
+    const secondPath = group.length > 1 ? store.files[group[1]]?.path : undefined;
     L.size = (headPath ? store.sizeCache[headPath] : undefined) ?? null;
+    L.provisional = [
+      headPath ? store.isProvisional(headPath) : false,
+      secondPath ? store.isProvisional(secondPath) : false,
+    ];
     L.need = uri2 ? 2 : 1;
     L.got = 0;
     // 每层独立平移：新图从居中开始，旧图翻到 back 后保留原视角（随即被清空）
@@ -107,7 +115,7 @@ function onLayerImgDone(idx: number, which: 0 | 1, e: Event) {
   } // 过期事件（快速翻页时被替换的 src）
   if (e.type === "load") {
     hqSources[idx][which] = img;
-    if (which === 0) {
+    if (which === 0 && (!L.provisional[0] || !L.size)) {
       L.size = { w: img.naturalWidth, h: img.naturalHeight };
     }
   } else {
@@ -115,7 +123,8 @@ function onLayerImgDone(idx: number, which: 0 | 1, e: Event) {
   }
   L.got++;
   if (L.got >= L.need) {
-    scheduleHq(idx, true); // 高画质位图后台生成、就绪后热替换（不阻塞翻页）
+    // 低分 JXR 预览等待防抖后再拉全分辨率/HQ，避免连按翻页触发多余全解码。
+    scheduleHq(idx, !L.provisional[0] && !L.provisional[1]);
     if (idx !== activeIdx.value) {
       flipTo(idx);
     }
@@ -219,6 +228,45 @@ function scheduleHq(i: number, immediate = false) {
   );
 }
 
+async function upgradeProvisionalJxrFull(
+  i: number,
+  which: 0 | 1,
+  src: string,
+  uri: string,
+  token: number,
+) {
+  const L = layers[i];
+  if (L.hq[which]?.full || !TAURI_AVAILABLE || !src) {
+    return;
+  }
+  let full: { path: string; width: number; height: number };
+  try {
+    full = await invoke<{ path: string; width: number; height: number }>("prepare_jxr", {
+      path: src,
+      full: true,
+    });
+  } catch {
+    return;
+  }
+  if (token !== hqTokens[i] || L.uri !== uri) {
+    return;
+  }
+  const fullUrl = convertFileSrc(full.path);
+  try {
+    const cacheImg = new Image();
+    cacheImg.crossOrigin = "anonymous";
+    cacheImg.src = fullUrl;
+    await cacheImg.decode();
+  } catch {
+    return;
+  }
+  if (token !== hqTokens[i] || L.uri !== uri) {
+    return;
+  }
+  store.markFullResolved(src, fullUrl);
+  L.hq[which] = { w: full.width, h: full.height, uri: fullUrl, full: true };
+}
+
 async function runHq(i: number) {
   const L = layers[i];
   if (!L.uri || !L.size || !containerSize.value) {
@@ -240,8 +288,27 @@ async function runHq(i: number) {
     }
     const isDng = lowerSrc.endsWith(".dng");
     const isJxr = lowerSrc.endsWith(".jxr");
-    if (t.w <= 0 || t.h <= 0 || t.w * t.h > HQ_MAX_PIXELS) {
+    if (t.w <= 0 || t.h <= 0) {
       releaseHqPage(i, t.which);
+      continue;
+    }
+    if (t.w * t.h > HQ_MAX_PIXELS) {
+      if (isJxr && L.provisional[t.which]) {
+        await upgradeProvisionalJxrFull(i, t.which, src, uri, token);
+        if (token !== hqTokens[i] || L.uri !== uri) {
+          return;
+        }
+      } else {
+        releaseHqPage(i, t.which);
+      }
+      continue;
+    }
+    if (
+      L.hq[t.which]?.uri &&
+      L.hq[t.which]?.w === t.w &&
+      L.hq[t.which]?.h === t.h &&
+      (L.hq[t.which]?.full || L.hq[t.which]?.alg === alg)
+    ) {
       continue;
     }
     const sameAsImg = t.w === img.naturalWidth && t.h === img.naturalHeight;
@@ -299,13 +366,20 @@ async function runHq(i: number) {
       if (token !== hqTokens[i] || L.uri !== uri) {
         return; // decode 期间已过期
       }
-      L.hq[t.which] = { w: nativeHq.width, h: nativeHq.height, uri: assetUrl };
+      L.hq[t.which] = { w: nativeHq.width, h: nativeHq.height, uri: assetUrl, alg };
       continue;
     }
 
     if (isJxr) {
-      // shortcut: SDR JXR 也跳过 canvas HQ 回退，需细分时再让 prepare_jxr 返回 HDR 标记。
-      releaseHqPage(i, t.which);
+      if (L.provisional[t.which]) {
+        await upgradeProvisionalJxrFull(i, t.which, src, uri, token);
+        if (token !== hqTokens[i] || L.uri !== uri) {
+          return;
+        }
+      } else {
+        // shortcut: SDR JXR 也跳过 canvas HQ 回退，需细分时再让 prepare_jxr 返回 HDR 标记。
+        releaseHqPage(i, t.which);
+      }
       continue;
     }
 
@@ -402,6 +476,14 @@ function hqSingleStyle(L: Layer) {
     height: `${L.size.h}px`,
     transform: `scale(${layerSingleScale(L)})`,
   };
+}
+
+// 单页底图样式：低分 JXR 预览按全分辨率逻辑尺寸占位再缩放，升级替换时零跳变
+function singleImgStyle(L: Layer) {
+  if (L.provisional[0] && L.size) {
+    return hqSingleStyle(L);
+  }
+  return { transform: `scale(${layerSingleScale(L)})` };
 }
 
 const effectClasses = computed(() => ({
@@ -858,7 +940,7 @@ defineExpose({
           crossorigin="anonymous"
           :class="{ 'no-anim': i !== activeIdx, 'hq-source': L.hq[0] }"
           :src="L.uri"
-          :style="{ transform: `scale(${layerSingleScale(L)})` }"
+          :style="singleImgStyle(L)"
           @load="onLayerImgDone(i, 0, $event)"
           @error="onLayerImgDone(i, 0, $event)"
         />
