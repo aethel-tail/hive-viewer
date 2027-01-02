@@ -4,6 +4,7 @@ import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import { LazyStore } from "@tauri-apps/plugin-store";
 import { t, type Locale, type MessageKey } from "@/i18n";
 import type { ResamplingAlgorithm } from "@/hqDownscale";
+import { SerialWarmQueue } from "./serialWarmQueue";
 
 export interface ImageFile {
   name: string;
@@ -17,7 +18,7 @@ export interface FolderContent {
 
 type ZoomMode = "fit" | "width" | "custom" | "dual-ltr" | "dual-rtl";
 type Size = { w: number; h: number };
-type PreparedDisplayResult = { path: string; width: number; height: number; provisional?: boolean };
+type PreparedDisplayResult = { path: string; memKey?: string; width: number; height: number };
 type SlideshowOrder = "loop" | "random";
 type SlideshowEffect = "none" | "flip" | "fade" | "slide";
 type EndReachAction = "loop" | "none" | "ask";
@@ -148,16 +149,6 @@ export const useViewerStore = defineStore("viewer", () => {
   const URI_CACHE_LIMIT = 500;
   const uriCache = new Map<string, string>();
   const sizeCache = reactive<Record<string, Size>>({});
-  const provisionalPaths = new Set<string>();
-
-  function isProvisional(path: string): boolean {
-    return provisionalPaths.has(path);
-  }
-
-  function markFullResolved(path: string, fullUri: string) {
-    setUriCache(path, fullUri);
-    provisionalPaths.delete(path);
-  }
 
   function getUriCache(path: string): string | undefined {
     const uri = uriCache.get(path);
@@ -186,9 +177,13 @@ export const useViewerStore = defineStore("viewer", () => {
   // 异步竞态守卫：连续翻页时只让最新一次 load 提交状态；
   // cacheGen 在 clearCaches 时递增，防止旧目录的预解码/探测任务回写新状态。
   let loadSeq = 0;
+  const loadGeneration = ref(0);
   let cacheGen = 0;
 
-  // 后台像素预解码（仅普通格式）：限制并发与驻留数量，避免抢占当前帧解码与大图内存膨胀。
+  const JXR_WARM_AHEAD = 4;
+  let jxrWarmTimer: number | undefined;
+
+  // 后台像素预解码：限制并发与驻留数量，避免抢占当前帧解码与大图内存膨胀。
   const WARM_DECODE_CONCURRENCY = 2;
   const WARM_DECODE_MAX_KEEP = 2;
   const WARM_DECODE_DELAY_MS = 100;
@@ -196,6 +191,37 @@ export const useViewerStore = defineStore("viewer", () => {
   const warmInflight = new Set<string>();
   const warmQueue: { path: string; uri: string; seq: number; gen: number }[] = [];
   let warmActive = 0;
+  // 本次调度允许进入 WebView 像素解码的 JXR 路径（紧邻前 2 张）；其余仅做后端 prepare。
+  const jxrDecodePaths = new Set<string>();
+
+  // JXR 预热串行执行，避免并发 prepare 抢占当前页资源；取消仅对未 invoke 的 pending 生效。
+  const jxrWarmQueue = new SerialWarmQueue(async (path) => {
+    const seq = loadSeq;
+    const gen = cacheGen;
+    const { uri } = await fetchAndMeasure(path);
+    if (
+      seq !== loadSeq ||
+      gen !== cacheGen ||
+      !jxrDecodePaths.has(path) ||
+      warmDecoded.has(path) ||
+      warmInflight.has(path) ||
+      warmQueue.some((item) => item.path === path)
+    ) {
+      return;
+    }
+    warmQueue.push({ path, uri, seq, gen });
+    drainWarmQueue();
+  });
+
+  // loadGeneration 在 prepare await 前递增，使已装入 back 的旧代次在新加载一开始就失去翻转资格。
+  function beginLoad(): number {
+    clearTimeout(jxrWarmTimer);
+    jxrWarmTimer = undefined;
+    jxrWarmQueue.clear();
+    jxrDecodePaths.clear();
+    loadGeneration.value++;
+    return ++loadSeq;
+  }
 
   // 幻灯片计时与随机顺序状态
   let timer: number | null = null;
@@ -369,23 +395,16 @@ export const useViewerStore = defineStore("viewer", () => {
     return /\.jxr$/i.test(path);
   }
 
-  // 取可加载 URL（asset 协议，WebView2 直接流式读文件，免 base64 大字符串 IPC），并确保 sizeCache 有该图尺寸。
-  // DNG 走 prepare_dng 生成缓存 JPEG；JXR 走 prepare_jxr 生成 WIC 解码后的缓存 PNG（保留 alpha），
+  // 取可加载 URL（普通格式走 asset 协议，JXR 优先走 hive-mem 内存直出，免落盘阻塞与 base64 IPC），并确保 sizeCache 有该图尺寸。
+  // DNG 走 prepare_dng 生成缓存 JPEG；JXR 走 prepare_jxr 直出全分辨率 PQ16/RGBA8 PNG，
   // 两者都返回实际位图尺寸并写入同一组 uriCache/sizeCache，后续双页、缩放、幻灯片、hqDownscale 与普通格式一致。
   // 每次进入都询问后端（命中后端 LRU 仅一次轻量 IPC），以便磁盘缓存回收后自愈、源文件改动后自动失效。
   async function fetchAndMeasure(path: string): Promise<{ uri: string; size: Size }> {
     const prepareCommand = isDngPath(path) ? "prepare_dng" : isJxrPath(path) ? "prepare_jxr" : null;
     if (prepareCommand) {
       const res = await invoke<PreparedDisplayResult>(prepareCommand, { path });
-      const uri = convertFileSrc(res.path);
+      const uri = res.memKey ? convertFileSrc(res.memKey, "hive-mem") : convertFileSrc(res.path);
       const size = { w: res.width, h: res.height };
-      if (prepareCommand === "prepare_jxr") {
-        if (res.provisional) {
-          provisionalPaths.add(path);
-        } else {
-          provisionalPaths.delete(path);
-        }
-      }
       setUriCache(path, uri);
       sizeCache[path] = size;
       return { uri, size };
@@ -401,7 +420,7 @@ export const useViewerStore = defineStore("viewer", () => {
 
   // 单页加载（fit/width/custom 用）
   async function loadImage(path: string) {
-    const seq = ++loadSeq;
+    const seq = beginLoad();
     try {
       const { uri } = await fetchAndMeasure(path);
       if (seq !== loadSeq) {
@@ -411,11 +430,9 @@ export const useViewerStore = defineStore("viewer", () => {
       dataUri2.value = "";
       groupIndices.value = [currentIndex.value];
 
-      // look-ahead 1 张：预热下一张（不 await，失败静默）
-      const nextIdx = currentIndex.value + 1;
-      if (nextIdx < files.value.length) {
-        warm(files.value[nextIdx].path);
-      }
+      scheduleWarmIndices(
+        Array.from({ length: JXR_WARM_AHEAD }, (_, i) => currentIndex.value + 1 + i),
+      );
     } catch (e) {
       console.error("Load failed:", e);
     }
@@ -424,7 +441,7 @@ export const useViewerStore = defineStore("viewer", () => {
   // 双页组加载：从 head 起按 D1=b 规则决定本组 1 或 2 张。
   // 规则：封面(0)单放；横图(w>=h)独占；竖图+下一竖图成双；竖图+横图/无下一张 → 当前单放。
   async function loadGroup(head: number) {
-    const seq = ++loadSeq;
+    const seq = beginLoad();
     const len = files.value.length;
     if (len === 0) {
       return;
@@ -459,14 +476,8 @@ export const useViewerStore = defineStore("viewer", () => {
       dataUri.value = aRes.uri;
       dataUri2.value = uri2;
 
-      // look-ahead 1 组：预热下一组（不 await，失败静默）
       const nextHead = head + group.length;
-      if (nextHead < len) {
-        warm(files.value[nextHead].path);
-        if (nextHead + 1 < len) {
-          warm(files.value[nextHead + 1].path);
-        }
-      }
+      scheduleWarmIndices(Array.from({ length: JXR_WARM_AHEAD }, (_, i) => nextHead + i));
     } catch (e) {
       console.error("Load group failed:", e);
     }
@@ -492,7 +503,7 @@ export const useViewerStore = defineStore("viewer", () => {
       img
         .decode()
         .then(() => {
-          if (item.gen !== cacheGen) {
+          if (item.gen !== cacheGen || item.seq !== loadSeq) {
             return;
           }
           if (warmDecoded.has(item.path)) {
@@ -517,12 +528,44 @@ export const useViewerStore = defineStore("viewer", () => {
     }
   }
 
+  function scheduleWarmIndices(indices: number[]) {
+    const seq = loadSeq;
+    const gen = cacheGen;
+    clearTimeout(jxrWarmTimer);
+    jxrWarmTimer = undefined;
+    jxrWarmQueue.clear();
+
+    const paths = indices
+      .map((i) => files.value[i]?.path)
+      .filter((p): p is string => p !== undefined);
+    const jxrPaths = paths
+      .filter((p) => isJxrPath(p) && !warmDecoded.has(p))
+      .slice(0, JXR_WARM_AHEAD);
+    jxrDecodePaths.clear();
+    for (const p of jxrPaths.slice(0, WARM_DECODE_MAX_KEEP)) {
+      jxrDecodePaths.add(p);
+    }
+    if (jxrPaths.length > 0) {
+      jxrWarmTimer = window.setTimeout(() => {
+        jxrWarmTimer = undefined;
+        if (seq !== loadSeq || gen !== cacheGen) {
+          return;
+        }
+        jxrWarmQueue.replace(jxrPaths);
+      }, 150);
+    }
+
+    for (const p of paths.filter((p) => !isDngPath(p) && !isJxrPath(p)).slice(0, 2)) {
+      warm(p);
+    }
+  }
+
   function warm(path: string) {
     const seq = loadSeq;
     const gen = cacheGen;
     fetchAndMeasure(path)
       .then(({ uri }) => {
-        if (isDngPath(path) || (isJxrPath(path) && !provisionalPaths.has(path))) {
+        if (isDngPath(path)) {
           return;
         }
         if (gen !== cacheGen || seq !== loadSeq) {
@@ -640,8 +683,11 @@ export const useViewerStore = defineStore("viewer", () => {
 
   function clearCaches() {
     cacheGen++;
+    clearTimeout(jxrWarmTimer);
+    jxrWarmTimer = undefined;
+    jxrWarmQueue.clear();
+    jxrDecodePaths.clear();
     uriCache.clear();
-    provisionalPaths.clear();
     for (const k of Object.keys(sizeCache)) {
       delete sizeCache[k];
     }
@@ -653,7 +699,6 @@ export const useViewerStore = defineStore("viewer", () => {
     const removed = new Set(paths);
     for (const path of removed) {
       uriCache.delete(path);
-      provisionalPaths.delete(path);
       delete sizeCache[path];
       warmDecoded.delete(path);
     }
@@ -808,7 +853,7 @@ export const useViewerStore = defineStore("viewer", () => {
       return false;
     }
     const target = head === 0 ? len : Math.min(head, len);
-    const seq = ++loadSeq;
+    const seq = beginLoad();
     if (
       !(await ensureSizes(target, seq, fileList)) ||
       seq !== loadSeq ||
@@ -909,13 +954,7 @@ export const useViewerStore = defineStore("viewer", () => {
     }
     await jumpToIndex(nextIdx);
     // random 顺序的 look-ahead：预热袋首（loadImage/loadGroup 的顺序预热对 random 无效）
-    const peek = shuffledBag[0];
-    if (peek !== undefined) {
-      warm(files.value[peek].path);
-      if (isDual.value && peek + 1 < files.value.length) {
-        warm(files.value[peek + 1].path);
-      }
-    }
+    scheduleWarmIndices(shuffledBag.slice(0, JXR_WARM_AHEAD));
   }
 
   async function jumpToIndex(index: number) {
@@ -1038,7 +1077,7 @@ export const useViewerStore = defineStore("viewer", () => {
       showToast(t("delete.done"));
       if (files.value.length === 0) {
         // 目录删空 → 回到占位页
-        loadSeq++;
+        beginLoad();
         currentIndex.value = 0;
         groupIndices.value = [];
         dataUri.value = "";
@@ -1374,6 +1413,7 @@ export const useViewerStore = defineStore("viewer", () => {
     currentIndex,
     dataUri,
     dataUri2,
+    loadGeneration,
     zoomMode,
     customZoom,
     groupIndices,
@@ -1400,8 +1440,6 @@ export const useViewerStore = defineStore("viewer", () => {
     isRtl,
     loadImage,
     loadGroup,
-    isProvisional,
-    markFullResolved,
     openFile,
     openFolder,
     openImageByPath,

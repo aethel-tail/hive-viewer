@@ -15,6 +15,7 @@ mod dng;
 mod hq;
 mod jxr;
 mod jxr_tone_map;
+mod mem_cache;
 mod self_update;
 
 const IMAGE_EXTENSIONS: &[&str] = &[
@@ -1205,18 +1206,12 @@ async fn prepare_dng(path: String) -> Result<dng::DngDisplay, String> {
 }
 
 /// 主查看器的 JXR 显示准备：SDR 走 WIC 32bpp PNG，HDR half-float 走 BT.709 PQ 16bit PNG。
-/// `full` 为 false/缺省时大图 HDR 先走快速低分预览，由前端停稳或放大时再升级全分辨率。
+/// 直接全分辨率解码并走内存缓存（hive-mem://），避免先出 1/4 模糊图再二次解码。
 #[tauri::command]
-async fn prepare_jxr(path: String, full: Option<bool>) -> Result<jxr::JxrDisplay, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        if full.unwrap_or(false) {
-            jxr::prepare_display(&path)
-        } else {
-            jxr::prepare_display_fast(&path)
-        }
-    })
-    .await
-    .map_err(|e| format!("准备 JXR 显示失败: {}", e))?
+async fn prepare_jxr(path: String) -> Result<jxr::JxrDisplay, String> {
+    tauri::async_runtime::spawn_blocking(move || jxr::prepare_display(&path))
+        .await
+        .map_err(|e| format!("准备 JXR 显示失败: {}", e))?
 }
 
 #[tauri::command]
@@ -1922,6 +1917,11 @@ pub fn run() {
         }));
     }
     builder
+        .register_asynchronous_uri_scheme_protocol("hive-mem", |_ctx, request, responder| {
+            tauri::async_runtime::spawn_blocking(move || {
+                responder.respond(mem_cache::handle_protocol_request(request));
+            });
+        })
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_store::Builder::new().build())
         .plugin(tauri_plugin_updater::Builder::new().build())
